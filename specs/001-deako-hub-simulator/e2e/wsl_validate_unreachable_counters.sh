@@ -159,9 +159,9 @@ sed -n '/async def _attempt_pass/,/async def _probe_device/p' "$PROBE_SRC" \
 report $? "the pass asks no question before writing" \
     "_attempt_pass() no longer consults get_last_witness; every device is written to, every pass"
 
-src_grep "$PROBE_SRC" "self._witnessed = len(answered)\$"
+src_grep "$PROBE_SRC" "self._witnessed = counts\[PROBE_ANSWERED\]\$"
 report $? "the pair counts the writes it made, and nothing else" \
-    "witnessed = len(answered), not len(skipped) + len(answered) -- which is what put a switch marked unreachable inside '35 answering'"
+    "only a device that answered its own write is counted; one that was skipped is not -- counting those is what put a switch marked unreachable inside '35 answering'"
 
 src_grep "$DEAKO_SRC" "^RETRY_DELAY_S = $RETRY_DELAY_S\$"
 report $? "the second miss is still brought forward by a single retry" \

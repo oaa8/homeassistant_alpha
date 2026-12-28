@@ -146,7 +146,7 @@ def hold_writes(client, monkeypatch, *, before: bool = True):
 
 
 async def test_a_pass_waits_for_a_command_that_has_not_been_confirmed(make_house):
-    """The Dec 2 case: motion turns a light on, the pass turns it off again."""
+    """Motion turns a light on; the pass must not turn it off again."""
     house = await make_house(FakeDevice(A, event_delay=0.2), FakeDevice(B))
     await house.client.control_device(A, True)
 
@@ -376,7 +376,7 @@ async def test_a_hub_that_stops_reading_does_not_block_every_light(
 
 
 async def test_an_overdue_pass_waits_for_the_refresh_after_a_reconnect(make_house):
-    """The November case: the probe re-lit lights ahead of the refresh."""
+    """Lights switched off during an outage must not be turned back on."""
     house = await make_house(FakeDevice(A, power=True), FakeDevice(B, power=True))
     gate = asyncio.Event()
     house.hub.devices[B].list_gate = gate
