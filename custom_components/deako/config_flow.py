@@ -66,7 +66,11 @@ def validate_host(value: Any) -> str:
     try:
         ipaddress.IPv4Address(host)
     except ValueError:
-        if not _HOSTNAME.match(host):
+        # A name whose last label is all digits is a mistyped IPv4 address:
+        # no real host name ends that way, and 192.168.1.460 would otherwise
+        # pass as one.
+        last_label = host.rstrip(".").rpartition(".")[2]
+        if not _HOSTNAME.match(host) or last_label.isdigit():
             raise ValueError(
                 "not an IPv4 address or a host name"
             ) from None
@@ -108,6 +112,11 @@ def _validate(user_input: dict[str, Any]) -> tuple[str, int, dict[str, str]]:
     return host, port, errors
 
 
+def _normalize_host(host: str) -> str:
+    """Return the form two spellings of one host name have in common."""
+    return host.lower().rstrip(".")
+
+
 def _address_already_configured(
     hass: HomeAssistant, host: str, port: int, ignore_entry_id: str | None = None
 ) -> bool:
@@ -123,7 +132,9 @@ def _address_already_configured(
         # A version 1 entry that has not been migrated yet still keeps its
         # address in options.
         existing = {**dict(entry.data), **dict(entry.options)}
-        if existing.get(CONF_IP_ADDRESS) != host:
+        if _normalize_host(
+            str(existing.get(CONF_IP_ADDRESS) or "")
+        ) != _normalize_host(host):
             continue
         if (existing.get(CONF_PORT) or DEFAULT_PORT) == port:
             return True
@@ -168,12 +179,22 @@ class DeakoOptionsFlowHandler(config_entries.OptionsFlow):
                 errors[CONF_IP_ADDRESS] = ERROR_ALREADY_CONFIGURED
 
             if not errors:
-                # The address lives in `data`, in one place. Updating it fires
-                # the entry's update listener, which reloads the integration so
-                # the old connection is closed before the new one is opened.
-                self.hass.config_entries.async_update_entry(
+                # The address lives in `data`, in one place.
+                changed = self.hass.config_entries.async_update_entry(
                     entry, data={CONF_IP_ADDRESS: host, CONF_PORT: port}
                 )
+                # Reloaded from here rather than from an update listener. Home
+                # Assistant drops the listener when setup fails, which is
+                # exactly when somebody comes here to correct the address. A
+                # reload also closes the old connection before opening the new
+                # one, which the hub's single slot requires.
+                if (
+                    changed
+                    or entry.state is not config_entries.ConfigEntryState.LOADED
+                ):
+                    self.hass.config_entries.async_schedule_reload(
+                        entry.entry_id
+                    )
                 return self.async_create_entry(title="", data={})
 
             host = user_input.get(CONF_IP_ADDRESS, host)

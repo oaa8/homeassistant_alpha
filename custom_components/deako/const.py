@@ -1,4 +1,10 @@
 """Constants for Deako."""
+from .pydeako.deako._deako import (
+    PROBE_ANSWERED,
+    PROBE_NO_ANSWER,
+    PROBE_NOT_ACKNOWLEDGED,
+)
+
 # Base component constants
 NAME = "Deako"
 DOMAIN = "deako"
@@ -50,10 +56,14 @@ PROBE_VALUE_OPTIONS = [PROBE_VALUE_ON, PROBE_VALUE_OFF]
 # Whether a switch answered the last probe pass that wrote to it (wayfinder
 # #45). The pass already computed this per device and discarded it into two
 # hub counts, which is part of why #44 took a week to attribute one light.
-# `unknown` until a pass that wrote to this switch has concluded.
-PROBE_OUTCOME_ANSWERED = "answered"
-PROBE_OUTCOME_NO_ANSWER = "no_answer"
-PROBE_OUTCOME_OPTIONS = [PROBE_OUTCOME_ANSWERED, PROBE_OUTCOME_NO_ANSWER]
+# `unknown` until a pass that wrote to this switch has concluded, and again if
+# the pass that last wrote to it was abandoned. `not_acknowledged` means the
+# hub never took the command, so it says nothing about the switch.
+PROBE_OUTCOME_OPTIONS = [
+    PROBE_ANSWERED,
+    PROBE_NO_ANSWER,
+    PROBE_NOT_ACKNOWLEDGED,
+]
 
 # The address of the hub is a safety control, not a convenience: the house has
 # three Deako nodes, the telnet server is exclusive, and one of the other nodes

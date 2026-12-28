@@ -130,21 +130,29 @@ class DeakoLightEntity(LightEntity):
             model=model,
         )
 
-        client.set_state_callback(uuid, self.on_update)
+        self.update()  # set initial state
+
+    async def async_added_to_hass(self) -> None:
+        """Start listening, now that there is somewhere to write state.
+
+        Registered here rather than in the constructor (wayfinder #53), so an
+        entity Home Assistant never adds, or has removed, is not still called.
+        """
+        self.client.add_connection_listener(self.on_connection_change)
+        self.client.set_state_callback(self.uuid, self.on_update)
         # wayfinder #37/#39: separate from the state callback above, and that
         # separation is the decision. The cache holds what the mesh witnessed;
         # this holds what we asked for, and it lives no further than this
         # entity -- see on_optimistic.
-        client.set_optimistic_callback(uuid, self.on_optimistic)
-        self.update()  # set initial state
-
-    async def async_added_to_hass(self) -> None:
-        """Start listening for the connection going up and down (O5)."""
-        self.client.add_connection_listener(self.on_connection_change)
+        self.client.set_optimistic_callback(self.uuid, self.on_optimistic)
+        # Anything reported since the constructor ran had nobody to tell.
+        self.update()
 
     async def async_will_remove_from_hass(self) -> None:
-        """Stop listening for connection changes."""
+        """Stop listening."""
         self.client.remove_connection_listener(self.on_connection_change)
+        self.client.remove_state_callback(self.uuid, self.on_update)
+        self.client.remove_optimistic_callback(self.uuid, self.on_optimistic)
 
     @property
     def available(self) -> bool:
@@ -180,10 +188,7 @@ class DeakoLightEntity(LightEntity):
         (re)connect. Nothing polls on top of it.
         """
         self.update()
-        # A DEVICE_FOUND can land between constructing this entity and Home
-        # Assistant adopting it, and writing state before then raises.
-        if self.hass is not None:
-            self.schedule_update_ha_state()
+        self.schedule_update_ha_state()
 
     @callback
     def on_optimistic(self, state: dict | None) -> None:
@@ -221,8 +226,7 @@ class DeakoLightEntity(LightEntity):
                 # sends none, and neither does a plain turn_on -- so whatever
                 # is displayed stays.
                 self._attr_brightness = round(state["dim"] * 2.55)
-        if self.hass is not None:
-            self.schedule_update_ha_state()
+        self.schedule_update_ha_state()
 
     @callback
     def on_connection_change(self, connected: bool) -> None:
@@ -256,7 +260,10 @@ class DeakoLightEntity(LightEntity):
         """Turn on the light."""
         dim = None
         if ATTR_BRIGHTNESS in kwargs:
-            dim = round(kwargs[ATTR_BRIGHTNESS] / 2.55, 0)
+            # A whole number, because that is what the hub's own messages
+            # carry, and never 0: the lowest brightnesses round down to it, and
+            # a light turned on at 0% is not on.
+            dim = max(1, round(kwargs[ATTR_BRIGHTNESS] / 2.55))
         _LOGGER.debug("Turning on %s with dim %s", self.uuid, dim)
         await self.control_device(True, dim)
 

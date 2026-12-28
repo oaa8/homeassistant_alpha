@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_IP_ADDRESS, CONF_PORT, Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HassJob, HomeAssistant
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 
 from .const import (
@@ -17,6 +17,7 @@ from .const import (
     PROBE_DATA,
 )
 from .probe import DeakoProber
+from .probe_store import DeakoProbeStore
 from .pydeako.deako import Deako, FindDevicesError
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
@@ -32,10 +33,47 @@ PLATFORMS: list[Platform] = [
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up deako from a config entry."""
-    entry.async_on_unload(entry.add_update_listener(update_listener))
+    address = get_connection_address(entry)
+    if address is None:
+        raise ConfigEntryError(
+            "No Deako hub address is configured. Set the address of the switch "
+            "to connect to in this integration's options."
+        )
 
-    await _initiate_connection(hass, entry)
+    # Read before anything can write to the hub: it says whether the probe may
+    # run at all, and how recently it last did.
+    probe_store = DeakoProbeStore(hass, entry.entry_id, address)
+    await probe_store.async_load()
 
+    connection = Deako(_address_provider(address))
+    forwarded = False
+    try:
+        await _async_connect(connection, address)
+        prober = DeakoProber(connection, probe_store)
+        hass.data.setdefault(DOMAIN, {})[entry.entry_id] = connection
+        hass.data.setdefault(PROBE_DATA, {})[entry.entry_id] = prober
+        forwarded = True
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        # Cancellation included. Whatever stopped setup, a connection left
+        # behind would hold the hub's only slot and lock out the next attempt.
+        try:
+            if forwarded:
+                await hass.config_entries.async_unload_platforms(
+                    entry, PLATFORMS
+                )
+        finally:
+            await _async_release(hass, entry, connection)
+        raise
+
+    prober.start()
+    # Home Assistant does not unload entries when it shuts down. Stopping here
+    # lets a pass in flight record that it was cut short.
+    entry.async_on_unload(
+        hass.async_add_shutdown_job(
+            HassJob(prober.stop, "stop the Deako reachability probe")
+        )
+    )
     return True
 
 
@@ -89,35 +127,34 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    prober = hass.data.get(PROBE_DATA, {}).get(entry.entry_id)
-    if prober is not None:
-        # Before the connection goes, not after: a pass in flight would
-        # otherwise spend its remaining commands on a socket that is being
-        # torn down, and every one of them would be counted against a device
-        # for a fault that is ours.
-        await prober.stop()
+    connection: Deako = hass.data[DOMAIN][entry.entry_id]
+    prober: DeakoProber = hass.data[PROBE_DATA][entry.entry_id]
 
-    connection = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    if connection is not None:
-        await connection.disconnect()
+    # First, and waited for: a pass in flight would otherwise carry on writing
+    # to a connection that is being torn down.
+    await prober.stop()
 
-    if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
-        hass.data.get(PROBE_DATA, {}).pop(entry.entry_id, None)
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        # The entities are still there, so what they depend on stays too.
+        prober.start()
+        return False
 
-    return unload_ok
+    await _async_release(hass, entry, connection)
+    return True
 
 
-async def update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload the entry so a changed address takes effect.
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Forget what the probe remembered about a removed entry."""
+    await DeakoProbeStore(hass, entry.entry_id, "").async_remove()
 
-    The telnet server is exclusive -- a second connection to the same node
-    hangs rather than replacing the first -- so the old connection has to be
-    closed before the new one is opened. A reload does exactly that, in that
-    order, and replaces the hand-rolled reconnect dance that used to compare
-    the running connection's address against the configured one.
-    """
-    await hass.config_entries.async_reload(entry.entry_id)
+
+async def _async_release(
+    hass: HomeAssistant, entry: ConfigEntry, connection: Deako
+) -> None:
+    """Close the connection and drop this entry's runtime data."""
+    hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    hass.data.get(PROBE_DATA, {}).pop(entry.entry_id, None)
+    await connection.disconnect()
 
 
 def get_connection_address(entry: ConfigEntry) -> str | None:
@@ -153,24 +190,17 @@ def _address_provider(address: str) -> Callable[[], Awaitable[tuple[str, str]]]:
     return get_address
 
 
-async def _initiate_connection(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Connect to the configured hub and enumerate its devices."""
-    address = get_connection_address(entry)
-    if address is None:
-        raise ConfigEntryError(
-            "No Deako hub address is configured. Set the address of the switch "
-            "to connect to in this integration's options."
-        )
+async def _async_connect(connection: Deako, address: str) -> None:
+    """Connect to the configured hub and enumerate its devices.
 
-    connection = Deako(_address_provider(address))
-
+    The caller closes the connection if this raises.
+    """
     await connection.connect()
     if not connection.is_connected():
         # connect() never raises: on failure it leaves a retry task running and
         # returns, so the only honest way to ask is to check. Without this the
         # first symptom of a wrong or unreachable address is a device-list
         # timeout ten seconds later, which reads like a hub problem.
-        await connection.disconnect()
         raise ConfigEntryNotReady(
             f"Cannot reach the Deako switch at {address}. Check that the "
             "address is right and that nothing else is connected to it."
@@ -184,26 +214,9 @@ async def _initiate_connection(hass: HomeAssistant, entry: ConfigEntry) -> None:
         # list request at all -- a partial enumeration is no longer fatal, see
         # DEVIATION (O1) in the vendored find_devices().
         _LOGGER.warning("Could not enumerate devices: %s", exc)
-        await connection.disconnect()
         raise ConfigEntryNotReady(exc) from exc
 
-    devices = connection.get_devices()
-    if len(devices) == 0:
-        await connection.disconnect()
+    if not connection.get_devices():
         raise ConfigEntryNotReady(
             f"The Deako switch at {address} reported no devices"
         )
-
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = connection
-
-    # The probe is created before the platforms so the switch entity can find
-    # it, and started only after they are up. That order is load-bearing: the
-    # switch restores the last on/off answer in async_added_to_hass, and a
-    # governor already running could otherwise fire a startup pass on a house
-    # whose owner had turned the probe off.
-    prober = DeakoProber(connection)
-    hass.data.setdefault(PROBE_DATA, {})[entry.entry_id] = prober
-
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
-    prober.start()

@@ -20,15 +20,10 @@ Wayfinder #39 adds **unacknowledged commands** on the hub: commands the hub
 never answered at all. It is deliberately a different question from the node
 status sensor's -- see DeakoDroppedCommands.
 
-Wayfinder #45 adds a third per-switch record, **last probe outcome**, and three
-more hub readings: **switches marked unreachable**, which counts the same set
-the per-switch sensors report one at a time, and **asymmetry probes** plus
-**asymmetry probes witnessed**, which are a measurement of an open question
-rather than a diagnostic. Read DeakoUnreachableDevices on why the marked count
-and the probe pair are supposed to differ, DeakoAsymmetryProbes on what is
-being measured and what happens if it comes back empty, and
-DeakoAsymmetryWitnessed on why the split is two entity states rather than two
-attributes.
+Wayfinder #45 adds a third per-switch record, **last probe outcome**, and
+**switches marked unreachable** on the hub, which counts the same set the
+per-switch sensors report one at a time. Read DeakoUnreachableDevices on why
+that count and the probe pair are supposed to differ.
 
 What the node status sensor honestly cannot say is set out on
 DeakoNodeStatus below. Read it before building anything on top of this.
@@ -62,8 +57,6 @@ from .const import (
     NODE_STATUS_OPTIONS,
     NODE_STATUS_UNREACHABLE,
     PROBE_DATA,
-    PROBE_OUTCOME_ANSWERED,
-    PROBE_OUTCOME_NO_ANSWER,
     PROBE_OUTCOME_OPTIONS,
     PROBE_VALUE_OFF,
     PROBE_VALUE_ON,
@@ -91,8 +84,6 @@ async def async_setup_entry(
             DeakoLastMessageAge(client, config),
             DeakoDevicesReporting(client, config),
             DeakoUnreachableDevices(client, config),
-            DeakoAsymmetryProbes(client, config),
-            DeakoAsymmetryWitnessed(client, config),
             DeakoLastProbePass(prober, client, config),
             DeakoProbeWitnessed(prober, client, config),
             DeakoProbeUnwitnessed(prober, client, config),
@@ -543,179 +534,6 @@ class DeakoUnreachableDevices(DeakoHubDiagnosticSensor):
         self.schedule_update_ha_state()
 
 
-class DeakoAsymmetryProbes(DeakoHubDiagnosticSensor):
-    """The asymmetry measurement, and nothing more (wayfinder #43/#45).
-
-    #43 left one question that twelve days of house history could not settle.
-    A switch marked `unreachable` that then emits an `EVENT` is either
-    **intermittent** -- genuinely reachable for a couple of minutes -- or
-    **asymmetric**, able to report but never to obey, in which case `online`
-    was never true. The median life of a cleared mark is 2.2 minutes, so the
-    hourly pass will nearly always miss the window; the only instrument that
-    fits inside it is a single `CONTROL` sent the instant the `EVENT` lands.
-
-    This reports it, as **two counts that are both entity states**, and that
-    is the whole design rather than a detail. `witnessed` climbing with the
-    total says intermittent; a total that climbs while `witnessed` stays put
-    says asymmetric.
-
-    **The split has to be two states, because long-term statistics only keep a
-    state.** This map preferred entities to log lines because the recorder
-    holds 60 days while statistics never purge (#10, #23), and the sample here
-    accrues a few clears a day -- so the question is asked months later by
-    construction. Asked directly, Home Assistant stores a statistics row of
-    `state`, `sum`, `change`, `last_reset` and **no attributes at all**: a
-    split carried in attributes would leave "847 probes sent" as the only
-    surviving fact, which cannot separate the two readings and is therefore
-    not a measurement. So the witnessed count is `DeakoAsymmetryWitnessed`
-    beside this one, and `unwitnessed` is the difference of two series that
-    both outlive the retention window.
-
-    **It builds no defence and nothing branches on it.** Asymmetry has never
-    been observed and this map does not keep mechanisms against faults nobody
-    has seen -- so if this comes back empty, nothing is built on it and the
-    measurement is what gets deleted.
-
-    **The attributes are an attribution record, not the measurement** (wayfinder
-    #45). This sends a real `CONTROL`, and #25's rule is that a probe write
-    must be attributable, because it is invisible in the recorder: it drives
-    the light to the value Home Assistant already believes, so `light.X` reads
-    the same before and after. `last_device` and `last_value` say what left the
-    building, written at the send rather than reconstructed afterwards, so the
-    row exists even if Home Assistant restarts inside the window.
-
-    Attributes are the right home for *that* job and the wrong one for the
-    split above: attribution is a question asked within days of a light moving,
-    comfortably inside the 60 days ordinary history keeps.
-
-    It deliberately does **not** write the probe pass's `last_probed` pair.
-    Doing so would point that timestamp at a write which produced no pass
-    outcome, and `DeakoLastProbeOutcome` is read against it to know which pass
-    a verdict belongs to.
-
-    `last_witnessed` is `None` while the window is open -- a different fact
-    from a measurement that came back unwitnessed. The two counts, not these
-    attributes, are the tally: the attributes describe the most recent write
-    only.
-
-    **Reading the verdict back out of history takes one query parameter.** The
-    write increments this sensor's state, so it lands as an ordinary recorded
-    row; the verdict arrives five seconds later and changes attributes only, so
-    the default history view -- and the Home Assistant history UI -- collapses
-    it, and every row then reads `last_witnessed: None` as though nothing ever
-    resolved. Ask with `significant_changes_only=0` and both rows are there.
-    Measured on the rig: 3 rows by default against 5 with the flag, the extra
-    two carrying `witnessed=False`. Nothing is lost either way -- each write is
-    its own row, so an overwrite by a later measurement cannot bury an earlier
-    one -- but the default reading is misleading and it is worth knowing before
-    somebody concludes the instrument is broken.
-    """
-
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
-    _attr_native_unit_of_measurement = "probes"
-
-    def __init__(self, client: Deako, entry: ConfigEntry) -> None:
-        """Set up the count."""
-        super().__init__(client, entry, "asymmetry_probes")
-
-    @property
-    def native_value(self) -> int:
-        """Return how many asymmetry probes have been sent since startup."""
-        probes, _witnessed = self.client.get_asymmetry_counts()
-        return probes
-
-    @property
-    def extra_state_attributes(self) -> dict[str, object]:
-        """Expose the split, and what the last measurement wrote."""
-        probes, witnessed = self.client.get_asymmetry_counts()
-        attrs: dict[str, object] = {
-            "witnessed": witnessed,
-            "unwitnessed": probes - witnessed,
-        }
-        last = self.client.get_asymmetry_last()
-        if last is None:
-            attrs.update({
-                "last_device": None,
-                "last_device_uuid": None,
-                "last_value": None,
-                "last_dim": None,
-                "last_witnessed": None,
-            })
-            return attrs
-        attrs.update({
-            "last_device": last["name"],
-            "last_device_uuid": last["uuid"],
-            "last_value": PROBE_VALUE_ON if last["power"] else PROBE_VALUE_OFF,
-            "last_dim": last["dim"],
-            "last_witnessed": last["witnessed"],
-        })
-        return attrs
-
-    async def async_added_to_hass(self) -> None:
-        """Move whenever a measurement concludes."""
-        self.client.add_asymmetry_listener(self.on_measurement)
-
-    async def async_will_remove_from_hass(self) -> None:
-        """Stop listening."""
-        self.client.remove_asymmetry_listener(self.on_measurement)
-
-    @callback
-    def on_measurement(self) -> None:
-        """Write the new split out."""
-        self.schedule_update_ha_state()
-
-
-class DeakoAsymmetryWitnessed(DeakoHubDiagnosticSensor):
-    """How many asymmetry measurements the switch actually answered.
-
-    The other half of the measurement, and a state rather than an attribute
-    for one reason: **long-term statistics keep a state and nothing else.**
-    Asked directly, Home Assistant stores `state`, `sum`, `change` and
-    `last_reset` per statistics row, with no attributes -- so a split carried
-    on `DeakoAsymmetryProbes` alone would purge with ordinary history at 60
-    days, leaving a total number of probes that cannot separate #43's two
-    readings from each other.
-
-    Read against its twin: climbing together is **intermittent**, a total
-    climbing while this stays flat is **asymmetric**. Both series outlive the
-    retention window, so the question can still be answered by somebody who
-    asks it next year -- which is the timescale this instrument was built for,
-    since a marked switch clears only a few times a day.
-
-    Deliberately the witnessed count rather than the unwitnessed one. Both
-    would do, since the pair and the difference carry the same information, but
-    a `TOTAL_INCREASING` series that stays at zero is the asymmetric reading
-    showing itself plainly, and a flat line is easier to trust than a line that
-    tracks its twin.
-    """
-
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
-    _attr_native_unit_of_measurement = "probes"
-
-    def __init__(self, client: Deako, entry: ConfigEntry) -> None:
-        """Set up the count."""
-        super().__init__(client, entry, "asymmetry_witnessed")
-
-    @property
-    def native_value(self) -> int:
-        """Return how many measurements were answered."""
-        _probes, witnessed = self.client.get_asymmetry_counts()
-        return witnessed
-
-    async def async_added_to_hass(self) -> None:
-        """Move whenever a measurement concludes."""
-        self.client.add_asymmetry_listener(self.on_measurement)
-
-    async def async_will_remove_from_hass(self) -> None:
-        """Stop listening."""
-        self.client.remove_asymmetry_listener(self.on_measurement)
-
-    @callback
-    def on_measurement(self) -> None:
-        """Write the new count out."""
-        self.schedule_update_ha_state()
-
-
 class DeakoRestoredProbeReading(RestoreEntity):
     """Carry a probe reading across a restart.
 
@@ -754,7 +572,8 @@ class DeakoRestoredProbeReading(RestoreEntity):
         """Return the restored reading as a datetime, if it parses."""
         if self._restored_state is None:
             return None
-        return dt_util.parse_datetime(self._restored_state)
+        parsed = dt_util.parse_datetime(self._restored_state)
+        return None if parsed is None else dt_util.as_utc(parsed)
 
     def restored_count(self) -> int | None:
         """Return the restored reading as a count, if it parses."""
@@ -804,17 +623,15 @@ class DeakoProbeNodeSensor(SensorEntity, DeakoRestoredProbeReading):
     async def async_added_to_hass(self) -> None:
         """Listen for this device being probed, and take back the last one."""
         await super().async_added_to_hass()
-        self.prober.add_device_listener(self.on_probe)
+        self.prober.add_device_listener(self.uuid, self.on_probe)
 
     async def async_will_remove_from_hass(self) -> None:
         """Stop listening."""
-        self.prober.remove_device_listener(self.on_probe)
+        self.prober.remove_device_listener(self.uuid, self.on_probe)
 
     @callback
-    def on_probe(self, uuid: str) -> None:
-        """One device was probed; ignore the other devices'."""
-        if uuid != self.uuid:
-            return
+    def on_probe(self) -> None:
+        """This device was probed, or its verdict is in."""
         self.schedule_update_ha_state()
 
 
@@ -918,6 +735,13 @@ class DeakoLastProbeOutcome(DeakoProbeNodeSensor):
     middle of the record is precisely the failure DeakoRestoredProbeReading
     exists to prevent -- so it is always read alongside `last_probed`, which
     says which pass it belongs to.
+
+    A pass that is abandoned does blank it (wayfinder #53). `last_probed` has
+    moved on by then, so the old verdict would be read as belonging to a write
+    whose answer nobody waited for.
+
+    `not_acknowledged` is a fault of the hub's rather than the switch's: it
+    never took the command, so the switch was never asked.
     """
 
     _attr_device_class = SensorDeviceClass.ENUM
@@ -931,16 +755,11 @@ class DeakoLastProbeOutcome(DeakoProbeNodeSensor):
 
     @property
     def native_value(self) -> str | None:
-        """Return whether it answered, or None if no pass has concluded."""
-        answered = self.prober.get_probe_answered(self.uuid)
-        if answered is not None:
-            return (
-                PROBE_OUTCOME_ANSWERED if answered
-                else PROBE_OUTCOME_NO_ANSWER
-            )
-        if self._restored_state in PROBE_OUTCOME_OPTIONS:
-            return self._restored_state
-        return None
+        """Return what came of the last write, or None if that is not known."""
+        restored = self._restored_state
+        if restored not in PROBE_OUTCOME_OPTIONS:
+            restored = None
+        return self.prober.get_probe_outcome(self.uuid, restored)
 
 
 class DeakoProbePassSensor(DeakoHubDiagnosticSensor, DeakoRestoredProbeReading):
@@ -995,21 +814,12 @@ class DeakoLastProbePass(DeakoProbePassSensor):
         """Set up the timestamp."""
         super().__init__(prober, client, entry, "last_probe_pass")
 
-    async def async_added_to_hass(self) -> None:
-        """Update on each pass, and hand the restored one to the governor."""
-        await super().async_added_to_hass()
-        restored = self.restored_timestamp()
-        if restored is not None:
-            self.prober.seed_last_pass(restored)
-
     @property
     def native_value(self) -> datetime | None:
         """Return when the last completed pass finished."""
         last = self.prober.last_pass_at
         if last is not None:
             return last
-        # Only reachable if the restored value would not parse, in which case
-        # the governor did not take it either.
         return self.restored_timestamp()
 
 
@@ -1022,12 +832,12 @@ class DeakoProbeWitnessed(DeakoProbePassSensor):
     nobody knows, and this is the entity that outlives the retention window
     long enough to answer it.
 
-    Counted as a census of the writes, which since wayfinder #45 is also a
-    census of the house: every device is written to every pass. #26 skipped a
-    device the passive detector had heard from and counted it as answering
-    anyway, so this number silently included devices nothing had asked -- and
-    on one measured pass that put a switch simultaneously marked `unreachable`
-    inside "35 answering".
+    Counted as a census of the writes, not of the house: a device that was
+    busy for the whole pass was never asked, and is in neither count. #26
+    skipped a device the passive detector had heard from and counted it as
+    answering anyway, so this number silently included devices nothing had
+    asked -- and on one measured pass that put a switch simultaneously marked
+    `unreachable` inside "35 answering".
     """
 
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -1056,6 +866,10 @@ class DeakoProbeUnwitnessed(DeakoProbePassSensor):
     it has never been measured. Numeric for the same reason as its twin, and
     restored across a restart for a reason that follows from being numeric:
     an `unknown` gap is a hole in a long-term statistic that never purges.
+
+    Since wayfinder #53 it counts switches only. A command the hub never
+    acknowledged used to land here as if the switch had ignored it; those, and
+    the devices the pass never wrote to, are on the attributes instead.
     """
 
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -1074,3 +888,11 @@ class DeakoProbeUnwitnessed(DeakoProbePassSensor):
         if unwitnessed is not None:
             return unwitnessed
         return self.restored_count()
+
+    @property
+    def extra_state_attributes(self) -> dict[str, int]:
+        """Account for the devices that are in neither count."""
+        return {
+            "not_acknowledged": self.prober.not_acknowledged,
+            "skipped": self.prober.skipped,
+        }

@@ -102,7 +102,7 @@ async_migrate_entry = _INIT_NS["async_migrate_entry"]
 _FLOW_NS = _extract(
     INTEGRATION_CONFIG_FLOW,
     {"_LABEL", "_HOSTNAME", "validate_host", "validate_port",
-     "_address_already_configured"},
+     "_normalize_host", "_address_already_configured"},
     {
         "ipaddress": ipaddress,
         "re": re,
@@ -223,6 +223,10 @@ def test_host_is_stripped():
         "192 168 86 46",
         "-nope",
         "no_underscores",
+        "192.168.1.460",  # a mistyped address, not a host name
+        "999.999.999.999",
+        "10.0.5",
+        "10.0.0.5.",
     ],
 )
 def test_invalid_hosts_are_rejected(host):
@@ -253,6 +257,12 @@ def test_duplicate_address_is_detected():
     """Deako's telnet server is exclusive, so a second entry would self-block."""
     hass = make_hass([make_entry(data={"ip_address": "10.0.0.5", "port": 23})])
     assert address_already_configured(hass, "10.0.0.5", 23) is True
+
+
+def test_duplicate_check_knows_two_spellings_of_one_name():
+    """Host names ignore case, and a trailing dot changes nothing."""
+    hass = make_hass([make_entry(data={"ip_address": "Deako.local.", "port": 23})])
+    assert address_already_configured(hass, "deako.LOCAL", 23) is True
 
 
 def test_duplicate_check_sees_an_unmigrated_entry():

@@ -40,9 +40,9 @@ SIM = "http://127.0.0.1:8080"
 DIMMER = "11111111-1111-4111-8111-111111111111"
 SWITCH = "33333333-3333-4333-8333-333333333333"
 
-WATCH = ("probe", "asymmetry", "unreachable", "node_status", "deako_hub")
+WATCH = ("probe", "unreachable", "node_status", "deako_hub")
 INTERESTING = ("dim", "witnessed", "unwitnessed", "unreachable_uuids",
-               "brightness", "last_device", "last_value", "last_witnessed")
+               "brightness", "not_acknowledged", "skipped")
 
 
 def token() -> str:
@@ -98,9 +98,8 @@ def history(entity: str) -> None:
     """History for one entity, including the attribute-only changes.
 
     `significant_changes_only=0` matters: an attribute-only update -- such as
-    the asymmetry measurement's verdict landing 5s after its write -- is
-    collapsed out of the default view, and every row then reads as though
-    nothing ever resolved.
+    the skipped count moving while the number that did not answer stays put --
+    is collapsed out of the default view.
     """
     rows = get(f"/api/history/period?filter_entity_id={entity}"
                "&significant_changes_only=0")
