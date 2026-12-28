@@ -196,7 +196,7 @@ RIG UP. It stays up until you stop this script.
 Drive it from another shell:
 
   python3 $E2E_DIR/rig_poke.py dump
-  python3 $E2E_DIR/rig_poke.py get sensor.deako_hub_asymmetry_probes
+  python3 $E2E_DIR/rig_poke.py get sensor.deako_hub_last_probe_pass
   python3 $E2E_DIR/rig_poke.py call button press button.deako_hub_run_census_now
   python3 $E2E_DIR/rig_poke.py deaf     # a switch leaves the mesh
   python3 $E2E_DIR/rig_poke.py hear     # and comes back

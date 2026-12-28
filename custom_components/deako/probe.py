@@ -32,19 +32,33 @@ and after and the recorder shows nothing at all. The per-switch
 `last_probed` / `last_probe_value` pair is the only possible witness, which is
 why they are written here at the moment the bytes leave, rather than
 reconstructed afterwards from a pass summary.
+
+**That accepted risk is about the hub being wrong, never about us being early.**
+A cached state that is out of date only because a command is still on its way,
+or because the hub has not finished refreshing us after a reconnect, is not
+echoed at all (wayfinder #53). The driver makes that call at the moment of
+writing; this module decides when a pass may start, comes back later for
+switches that were busy, and never counts one it did not write to.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Protocol
 
-from homeassistant.util import dt as dt_util
-
-from .pydeako.deako import Deako, DeviceCommandError
-from .pydeako.deako._deako import DEVICE_FOUND_WINDOW_S, WITNESS_WINDOW_S
+from .pydeako.deako import Deako, DeviceCommandError, ProbeWrite
+from .pydeako.deako._deako import (
+    DEVICE_FOUND_WINDOW_S,
+    PROBE_ANSWERED,
+    PROBE_NO_ANSWER,
+    PROBE_NOT_ACKNOWLEDGED,
+    RETRY_DELAY_S,
+    WITNESS_WINDOW_S,
+)
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
@@ -72,8 +86,33 @@ PASS_SETTLE_S = WITNESS_WINDOW_S + 2
 # announcing is asking a question about our own timing, not about the mesh.
 FIRST_PASS_DELAY_S = DEVICE_FOUND_WINDOW_S
 
+# How long a pass keeps coming back for switches that were busy when their turn
+# came. The longest a single command can stay unsettled is its window, the
+# retry delay, and the retry's own window.
+DEFER_LIMIT_S = 2 * WITNESS_WINDOW_S + RETRY_DELAY_S + 5
+DEFER_POLL_S = 1
+
+# How long the governor waits after an unexpected error before trying again.
+GOVERNOR_ERROR_DELAY_S = 60
+
 TRIGGER_SCHEDULED = "scheduled"
 TRIGGER_MANUAL = "manual"
+
+
+class ProbeSettings(Protocol):
+    """What the probe has to remember across a reload or a restart."""
+
+    enabled: bool
+
+    @property
+    def last_attempt_at(self) -> datetime | None:
+        """When the last automatic or manual pass began against this hub."""
+
+    async def async_set_enabled(self, enabled: bool) -> None:
+        """Remember whether automatic passes are allowed."""
+
+    async def async_record_attempt(self, when: datetime) -> None:
+        """Remember that a pass began."""
 
 
 class DeakoProber:
@@ -95,18 +134,19 @@ class DeakoProber:
     this whole design rests on.
     """
 
-    def __init__(self, client: Deako) -> None:
+    def __init__(self, client: Deako, settings: ProbeSettings) -> None:
         """Bind to the connection whose devices this probes."""
         self._client = client
-        self._enabled = True
+        self._settings = settings
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
         self._census_task: asyncio.Task | None = None
+        self._stopped = False
 
         # Governor state, on the monotonic clock: it is only ever read as a
         # difference, and must not move when the wall clock is corrected.
-        self._next_due = time.monotonic() + FIRST_PASS_DELAY_S
+        self._next_due = time.monotonic() + self._initial_delay()
 
         # What the entities read. `last_pass_at` deliberately advances only on
         # a pass that *completed*: its job is to show the probe stopping, so a
@@ -117,13 +157,42 @@ class DeakoProber:
         self._unwitnessed: int | None = None
         self._probed_at: dict[str, datetime] = {}
         self._probe_value: dict[str, tuple[bool, int | None]] = {}
-        # Whether each device answered the last pass that wrote to it
-        # (wayfinder #45). `_conclude_pass` already computes this per uuid and
-        # used to throw it away into two counts.
-        self._probe_answered: dict[str, bool] = {}
+        self._not_acknowledged: int | None = None
+        self._skipped: int | None = None
+        # What came of the last write to each device (wayfinder #45), or None
+        # where the pass that made it was abandoned and nobody will ever know.
+        self._probe_outcome: dict[str, str | None] = {}
 
         self._pass_listeners: list[Callable[[], None]] = []
-        self._device_listeners: list[Callable[[str], None]] = []
+        self._device_listeners: dict[str, list[Callable[[], None]]] = {}
+
+    def _initial_delay(self) -> float:
+        """How long the first automatic pass has to wait.
+
+        The rule is "no automatic pass inside an hour of the last attempt", and
+        a restart or a reload is not a way round it: without the remembered
+        attempt the probe would start with no memory and write to the whole
+        house fifteen seconds later, every time.
+        """
+        last = self._settings.last_attempt_at
+        if last is None:
+            return FIRST_PASS_DELAY_S
+        age = (datetime.now(UTC) - last).total_seconds()
+        if age < 0:
+            # A stamp in the future means the clock moved, not that a pass is
+            # pending. Ignore it rather than defer for the difference.
+            _LOGGER.debug("Ignoring a remembered probe pass dated in the future")
+            return FIRST_PASS_DELAY_S
+        remaining = PROBE_INTERVAL_S - age
+        if remaining <= FIRST_PASS_DELAY_S:
+            return FIRST_PASS_DELAY_S
+        _LOGGER.info(
+            "The last probe pass was %i s ago; the next one is held for "
+            "another %i s",
+            age,
+            remaining,
+        )
+        return remaining
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -131,7 +200,9 @@ class DeakoProber:
         """Begin governing. Nothing is sent until the first pass falls due."""
         if self._task is not None:
             return
+        self._stopped = False
         self._client.add_connection_listener(self._on_connection_change)
+        self._client.add_sweep_listener(self._on_sweep)
         self._task = asyncio.create_task(self._governor())
 
     async def stop(self) -> None:
@@ -140,31 +211,41 @@ class DeakoProber:
         A pass abandoned here has already written its per-switch attribution
         records for the commands it sent, which is the point: those record what
         left the building, and unloading the entry does not un-send them.
+
+        Returns only once the tasks have ended, so nothing here can write to a
+        connection the caller is about to close. That includes a census asked
+        for after this: its button outlives us by a moment while unloading.
         """
+        self._stopped = True
         self._client.remove_connection_listener(self._on_connection_change)
-        for task in (self._task, self._census_task):
-            if task is not None:
-                task.cancel()
+        self._client.remove_sweep_listener(self._on_sweep)
+        tasks = [
+            task for task in (self._task, self._census_task)
+            if task is not None
+        ]
         self._task = None
         self._census_task = None
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     # -- what the entities read -------------------------------------------
 
     @property
     def enabled(self) -> bool:
         """Whether automatic passes are allowed to run."""
-        return self._enabled
+        return self._settings.enabled
 
-    def set_enabled(self, enabled: bool) -> None:
+    async def async_set_enabled(self, enabled: bool) -> None:
         """Turn automatic passes on or off.
 
         Turning it back on wakes the governor, so a house that has been
         unprobed for longer than the interval gets its census immediately
         rather than at the top of some hour it cannot see.
         """
-        if enabled == self._enabled:
+        if enabled == self.enabled:
             return
-        self._enabled = enabled
+        await self._settings.async_set_enabled(enabled)
         _LOGGER.info(
             "The reachability probe is now %s",
             "enabled" if enabled else "disabled",
@@ -176,44 +257,6 @@ class DeakoProber:
         """When the last *completed* pass finished, or None if none has."""
         return self._last_pass_at
 
-    def seed_last_pass(self, when: datetime) -> None:
-        """Take back the last completed pass across a restart.
-
-        The governor's rule is "no automatic pass inside an hour of the last",
-        and without this a restart is a hole in it: the prober would start with
-        no memory, find nothing to hold it back, and write to all 37 devices
-        fifteen seconds later. Restarting Home Assistant twice while looking
-        into something would then be two unguarded passes -- which is the same
-        write storm the reconnect case exists to prevent, arriving through the
-        front door instead.
-
-        Seeded from the hub's own last-probe-pass entity, which Home Assistant
-        restores from the recorder, so the number is one this installation
-        wrote. A pass older than the interval leaves the startup delay alone
-        and simply falls due, which is the correct answer to "Home Assistant
-        was off all night".
-        """
-        if self._last_pass_at is not None:
-            return
-        age = (dt_util.utcnow() - when).total_seconds()
-        if age < 0:
-            # A restored stamp in the future means the clock moved, not that a
-            # pass is pending. Ignore it rather than defer for the difference.
-            _LOGGER.debug("Ignoring a restored probe pass dated in the future")
-            return
-        self._last_pass_at = when
-        remaining = PROBE_INTERVAL_S - age
-        if remaining > 0:
-            self._next_due = max(
-                self._next_due, time.monotonic() + remaining,
-            )
-            _LOGGER.info(
-                "The last probe pass was %i s ago; the next one is held for "
-                "another %i s",
-                age,
-                remaining,
-            )
-
     @property
     def witnessed(self) -> int | None:
         """How many of the devices we wrote to answered in the last pass."""
@@ -221,8 +264,18 @@ class DeakoProber:
 
     @property
     def unwitnessed(self) -> int | None:
-        """How many of the devices we wrote to did not answer."""
+        """How many devices the hub commanded for us and did not answer."""
         return self._unwitnessed
+
+    @property
+    def not_acknowledged(self) -> int | None:
+        """How many of the last pass's commands the hub never took."""
+        return self._not_acknowledged
+
+    @property
+    def skipped(self) -> int | None:
+        """How many devices the last pass never wrote to, being busy."""
+        return self._skipped
 
     def get_probed_at(self, uuid: str) -> datetime | None:
         """When this device was last written to by the probe."""
@@ -232,12 +285,17 @@ class DeakoProber:
         """The (power, dim) the probe last sent to this device."""
         return self._probe_value.get(uuid)
 
-    def get_probe_answered(self, uuid: str) -> bool | None:
-        """Whether this device answered the last pass that wrote to it.
+    def get_probe_outcome(
+        self, uuid: str, default: str | None = None,
+    ) -> str | None:
+        """Return what came of the last write to this device.
 
-        None until a pass that wrote to it has concluded (wayfinder #45).
+        `default` until something is known about a write made since startup,
+        which is where a restored reading belongs. None once a pass that wrote
+        to it was abandoned: an older verdict beside a newer `last_probed`
+        would describe a write it does not belong to.
         """
-        return self._probe_answered.get(uuid)
+        return self._probe_outcome.get(uuid, default)
 
     def add_pass_listener(self, listener: Callable[[], None]) -> None:
         """Register a listener for a pass concluding."""
@@ -249,15 +307,21 @@ class DeakoProber:
         if listener in self._pass_listeners:
             self._pass_listeners.remove(listener)
 
-    def add_device_listener(self, listener: Callable[[str], None]) -> None:
+    def add_device_listener(
+        self, uuid: str, listener: Callable[[], None],
+    ) -> None:
         """Register a listener for one device being probed."""
-        if listener not in self._device_listeners:
-            self._device_listeners.append(listener)
+        listeners = self._device_listeners.setdefault(uuid, [])
+        if listener not in listeners:
+            listeners.append(listener)
 
-    def remove_device_listener(self, listener: Callable[[str], None]) -> None:
+    def remove_device_listener(
+        self, uuid: str, listener: Callable[[], None],
+    ) -> None:
         """Unregister a per-device listener."""
-        if listener in self._device_listeners:
-            self._device_listeners.remove(listener)
+        listeners = self._device_listeners.get(uuid, [])
+        if listener in listeners:
+            listeners.remove(listener)
 
     # -- triggers ----------------------------------------------------------
 
@@ -268,6 +332,9 @@ class DeakoProber:
         a pass takes the better part of a minute, and a service call that
         blocks for that long looks like a hang.
         """
+        if self._stopped:
+            _LOGGER.warning("The probe has been stopped; not running a census")
+            return
         if self._census_task is not None and not self._census_task.done():
             _LOGGER.info("A census is already running; ignoring the request")
             return
@@ -281,173 +348,229 @@ class DeakoProber:
                 "run is that one"
             )
             return
-        await self._attempt_pass(TRIGGER_MANUAL)
+        try:
+            await self._attempt_pass(TRIGGER_MANUAL)
+        except Exception:  # pylint: disable=broad-exception-caught
+            _LOGGER.exception("The manual probe pass failed")
 
     def _on_connection_change(self, connected: bool) -> None:
-        """Bring the next pass forward when the hub comes back.
+        """Let the governor look again; it decides whether anything happens."""
+        self._wake.set()
 
-        Only ever a nudge: the governor decides whether anything happens, which
-        is what stops the flapping node from turning a reconnect into a write
-        storm.
-        """
-        if connected:
-            self._wake.set()
+    def _on_sweep(self) -> None:
+        """A refresh finished, which is what a due pass may be waiting for."""
+        self._wake.set()
 
     # -- the governor ------------------------------------------------------
 
     async def _governor(self) -> None:
-        """Wait for a pass to fall due, then run one if it is allowed."""
+        """Keep governing, whatever goes wrong with any one pass."""
         while True:
-            self._wake.clear()
-            remaining = self._next_due - time.monotonic()
-            if remaining > 0:
-                try:
-                    await asyncio.wait_for(self._wake.wait(), remaining)
-                except (TimeoutError, asyncio.TimeoutError):
-                    pass
-                # Whether the wait ended in a nudge or in the clock running
-                # out, the decision is made from the state, never from which
-                # of the two woke us.
-                continue
-
-            if not self._enabled:
-                _LOGGER.debug("A pass is due but the probe is turned off")
-                await self._wake.wait()
-                continue
-
-            if not self._client.is_connected():
-                # Not deferred by the governor, because nothing was sent: the
-                # pass stays due, and the reconnect that fixes this is exactly
-                # what wakes us to run it.
-                _LOGGER.info(
-                    "A probe pass is due but there is no connection to the "
-                    "hub; waiting for one"
+            try:
+                await self._govern()
+            except Exception:  # pylint: disable=broad-exception-caught
+                _LOGGER.exception(
+                    "The reachability probe hit an unexpected error; it will "
+                    "carry on",
                 )
-                await self._wake.wait()
-                continue
+                self._next_due = max(
+                    self._next_due, time.monotonic() + GOVERNOR_ERROR_DELAY_S,
+                )
 
+    async def _govern(self) -> None:
+        """Wait for something to change, or run a pass if one is allowed.
+
+        One step at a time, and every step decides from the current state
+        rather than from what woke it.
+        """
+        self._wake.clear()
+        remaining = self._next_due - time.monotonic()
+        if remaining > 0:
+            try:
+                await asyncio.wait_for(self._wake.wait(), remaining)
+            except TimeoutError:
+                pass
+            return
+
+        # None of these is charged to the hourly budget, because nothing was
+        # sent: the pass stays due, and whatever clears the obstacle wakes us.
+        if not self.enabled:
+            _LOGGER.debug("A pass is due but the probe is turned off")
+        elif not self._client.is_connected():
+            _LOGGER.info(
+                "A probe pass is due but there is no connection to the "
+                "hub; waiting for one"
+            )
+        elif not self._client.resynced:
+            # What we hold is from before the outage. Echoing it would undo
+            # anything switched at the wall while we were away.
+            _LOGGER.info(
+                "A probe pass is due but the hub has not finished reporting "
+                "its devices; waiting for that"
+            )
+        else:
             await self._attempt_pass(TRIGGER_SCHEDULED)
+            return
+        await self._wake.wait()
 
     async def _attempt_pass(self, trigger: str) -> None:
         """Run one pass, and hold the hourly budget against it either way.
 
-        The budget is spent on the *attempt*, not on the success. A pass that
-        the hub abandoned halfway still wrote to the mesh, and the flapping
-        node is the case that decides this: charging only successes would let a
-        node that drops the connection mid-pass earn a fresh 37-device attempt
-        every time it came back.
+        The budget is spent on the *attempt*, not on the success, and is
+        remembered before the first write. A pass that the hub abandoned
+        halfway still wrote to the mesh, and the flapping node is the case that
+        decides this: charging only successes would let a node that drops the
+        connection mid-pass earn a fresh 37-device attempt every time it came
+        back. A reload or a restart halfway is the same case.
 
-        **Every device is written to, every pass** (wayfinder #45). #26 skipped
-        a device the passive detector had heard from since the previous pass
-        ended, and counted it as answering. #43 convicted that rule: at one
-        `22:47:18` pass it skipped 15 of 37 devices, and one of the 15 it
-        counted inside "35 answering" was a switch simultaneously marked
-        `unreachable`. The two numbers on the hub were a *snapshot* including
-        devices nothing had asked, dressed as a *census of the writes*.
-
-        It bought about 17 s of a pass that now costs ~41 s instead of ~24 s,
-        hourly, and cost a cache to maintain, a rule to test and a way to be
-        wrong. Removing it adds no exposure to #44's echo defect either: the
-        devices it skipped were precisely the ones whose cache had *just* been
-        refreshed by a real actuation, which are the writes guaranteed safe.
+        **Every device that can safely be written to is, every pass**
+        (wayfinder #45). #26 skipped a device the passive detector had heard
+        from since the previous pass ended, and counted it as answering. #43
+        convicted that rule: a switch simultaneously marked `unreachable` was
+        inside "35 answering". A switch left out here is one whose state was
+        unsettled for the whole pass, and it is counted as skipped and nothing
+        else (wayfinder #53).
         """
         async with self._lock:
+            generation = self._client.connection_generation
             self._next_due = time.monotonic() + PROBE_INTERVAL_S
+            await self._settings.async_record_attempt(datetime.now(UTC))
 
-            probed: dict[str, float] = {}
-            aborted = False
+            writes: dict[str, ProbeWrite] = {}
+            concluded = False
+            try:
+                skipped = await self._write_pass(generation, writes)
+                if skipped is not None:
+                    await asyncio.sleep(PASS_SETTLE_S)
+                if skipped is None or self._connection_changed(generation):
+                    _LOGGER.warning(
+                        "The %s probe pass was abandoned after %i of %i "
+                        "devices: the connection to the hub went away",
+                        trigger,
+                        len(writes),
+                        len(self._client.get_devices()),
+                    )
+                elif not writes:
+                    _LOGGER.warning(
+                        "The %s probe pass wrote to nothing: no device had a "
+                        "settled state to send",
+                        trigger,
+                    )
+                else:
+                    concluded = True
+                    self._conclude_pass(trigger, writes, skipped)
+            finally:
+                if not concluded:
+                    for uuid in writes:
+                        self._probe_outcome[uuid] = None
+                        self._notify_device(uuid)
 
-            for uuid in list(self._client.get_devices()):
-                if not self._client.is_connected():
-                    aborted = True
-                    break
+    def _connection_changed(self, generation: int) -> bool:
+        """Report whether this pass has outlived its connection."""
+        return (
+            not self._client.is_connected()
+            or self._client.connection_generation != generation
+        )
 
-                if not await self._probe_device(uuid):
-                    aborted = True
-                    break
-                probed[uuid] = time.monotonic()
+    async def _write_pass(
+        self, generation: int, writes: dict[str, ProbeWrite],
+    ) -> list[str] | None:
+        """Write to every device, coming back for the ones that were busy.
+
+        Returns the devices never written to, or None if the connection was
+        lost. `writes` is filled in as it goes, so that an abandoned pass still
+        knows what it sent.
+        """
+        # Anything the last refresh missed gets another chance to report, and
+        # can still be written to when the pass comes back for it.
+        await self._client.refresh_stale_devices()
+        waiting = list(self._client.get_devices())
+        give_up_at: float | None = None
+        while True:
+            busy: list[str] = []
+            for uuid in waiting:
+                if self._connection_changed(generation):
+                    return None
+                try:
+                    write = await self._client.probe_device(uuid, generation)
+                except DeviceCommandError as exc:
+                    _LOGGER.warning("Could not probe %s: %s", uuid, exc.reason)
+                    return None
+                if write is None:
+                    busy.append(uuid)
+                    continue
+                writes[uuid] = write
+                self._record_write(write)
                 await asyncio.sleep(PROBE_SPACING_S)
 
-            if aborted:
-                _LOGGER.warning(
-                    "The %s probe pass was abandoned after %i of %i "
-                    "devices: the connection to the hub went away",
-                    trigger,
-                    len(probed),
-                    len(self._client.get_devices()),
+            waiting = busy
+            if not waiting:
+                return []
+            now = time.monotonic()
+            if give_up_at is None:
+                give_up_at = now + DEFER_LIMIT_S
+            if now >= give_up_at:
+                _LOGGER.info(
+                    "Not probing %s this time: no settled state to send",
+                    ", ".join(waiting),
                 )
-                return
+                return waiting
+            await asyncio.sleep(DEFER_POLL_S)
 
-            await asyncio.sleep(PASS_SETTLE_S)
-            self._conclude_pass(trigger, probed)
+    def _record_write(self, write: ProbeWrite) -> None:
+        """Record that the probe wrote to a device, and what it sent.
 
-    async def _probe_device(self, uuid: str) -> bool:
-        """Echo one device's cached state back to it, and record that we did.
-
-        Returns whether the command was sent. The record is written on the way
-        out rather than afterwards, because it is an attribution record for a
-        write: what matters is that the bytes left, and a pass that dies before
-        it finishes must not take the evidence of its own writes with it.
+        An attribution record for a write: what matters is that the bytes left,
+        and a pass that dies before it finishes must not take the evidence of
+        its own writes with it.
         """
-        state = self._client.get_state(uuid) or {}
-        power = bool(state.get("power", False))
-        # Only ever alongside `power: true`. Home Assistant's own turn_off
-        # sends no dim, and a dim carried on an off command is a brightness
-        # somebody did not ask for.
-        dim = state.get("dim") if power else None
-
-        try:
-            await self._client.control_device(uuid, power, dim)
-        except DeviceCommandError as exc:
-            _LOGGER.warning("Could not probe %s: %s", uuid, exc.reason)
-            return False
-
-        self._probed_at[uuid] = dt_util.utcnow()
-        self._probe_value[uuid] = (power, dim)
+        self._probed_at[write.uuid] = datetime.now(UTC)
+        self._probe_value[write.uuid] = (write.power, write.dim)
         _LOGGER.debug(
-            "Probed %s by echoing power=%s dim=%s", uuid, power, dim,
+            "Probed %s by echoing power=%s dim=%s",
+            write.uuid, write.power, write.dim,
         )
-        self._notify_device(uuid)
-        return True
+        self._notify_device(write.uuid)
 
-    def _conclude_pass(self, trigger: str, probed: dict[str, float]) -> None:
+    def _conclude_pass(
+        self, trigger: str, writes: dict[str, ProbeWrite], skipped: list[str],
+    ) -> None:
         """Publish what the pass found.
 
-        A device counts as answering if the mesh spoke for it after we wrote to
-        it. With the skip rule gone (wayfinder #45) the pair means exactly what
-        the entity names claim: **of the devices we wrote to, how many
-        answered.** Every device was written to, so it is also a census of the
-        house -- the two readings coincide now instead of being conflated.
+        **Of the devices we wrote to, how many answered.** A device counts as
+        answering if the mesh spoke for it within one witness window of our
+        write, whatever its place in the pass. A command the hub never
+        acknowledged is counted on its own, because it is no evidence about the
+        switch, and so is a device that was never written to.
 
         The per-device verdict is kept rather than discarded into the counts
-        (#45, item 4). It was already computed here; #44 spent a week
-        attributing a light that moved partly because nothing recorded whether
-        an individual switch had answered its probe.
+        (#45, item 4). #44 spent a week attributing a light that moved partly
+        because nothing recorded whether an individual switch had answered.
         """
-        answered = [
-            uuid for uuid, sent_at in probed.items()
-            if (seen := self._client.get_last_witness(uuid)) is not None
-            and seen >= sent_at
-        ]
+        outcomes = {uuid: write.outcome() for uuid, write in writes.items()}
+        self._probe_outcome.update(outcomes)
+        counts = Counter(outcomes.values())
 
-        self._last_pass_at = dt_util.utcnow()
-        self._witnessed = len(answered)
-        self._unwitnessed = len(probed) - len(answered)
+        self._last_pass_at = datetime.now(UTC)
+        self._witnessed = counts[PROBE_ANSWERED]
+        self._unwitnessed = counts[PROBE_NO_ANSWER]
+        self._not_acknowledged = counts[PROBE_NOT_ACKNOWLEDGED]
+        self._skipped = len(skipped)
 
-        answered_set = set(answered)
-        for uuid in probed:
-            self._probe_answered[uuid] = uuid in answered_set
-
-        log = _LOGGER.warning if self._unwitnessed else _LOGGER.info
+        complete = self._witnessed == len(writes)
+        log = _LOGGER.info if complete else _LOGGER.warning
         log(
             "The %s probe pass finished: %i of %i devices written to "
-            "answered, %i did not",
+            "answered, %i did not, %i commands were not acknowledged by the "
+            "hub, %i devices were skipped",
             trigger,
             self._witnessed,
-            len(probed),
+            len(writes),
             self._unwitnessed,
+            self._not_acknowledged,
+            self._skipped,
         )
-        for uuid in probed:
+        for uuid in writes:
             self._notify_device(uuid)
         self._notify_pass()
 
@@ -463,8 +586,8 @@ class DeakoProber:
 
     def _notify_device(self, uuid: str) -> None:
         """Tell one device's entities it was just probed."""
-        for listener in list(self._device_listeners):
+        for listener in list(self._device_listeners.get(uuid, ())):
             try:
-                listener(uuid)
+                listener()
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 _LOGGER.error("Probe device listener failed: %s", exc)

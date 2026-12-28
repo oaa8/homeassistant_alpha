@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end proof for wayfinder #45: the rebuilt counters, and the instrument
-# that measures what clears an unreachable mark, in a real Home Assistant
-# against the simulator.
+# End-to-end proof for wayfinder #45: the rebuilt counters, in a real Home
+# Assistant against the simulator.
 #
 # #43 found that the mark and the probe counters are two computations that
 # never read each other, and that the probe's skip rule let them contradict
@@ -24,25 +23,14 @@
 #      that did not, **in the same pass**. Before this, a hub reading of "1 did
 #      not answer" against 37 switches did not say which one, which #44 named
 #      as part of why attributing a light that moved took a week.
-#   4. The asymmetry instrument fires on a marked switch and records an outcome
-#      **without altering when the mark clears**, and without feeding the
-#      detector it is measuring.
+#   4. An EVENT clears a mark and sends nothing back. #45 shipped a measurement
+#      that wrote to the switch at that moment, with the probe turned off or
+#      not; it was removed in #53, and this holds that it stays gone.
 #
 # Phase 6 is not from the ticket. It was found by bringing this rig up and
 # driving it by hand, which is the bar this map actually sets -- a suite only
 # asks what its author thought of, and its author did not think of a hub
 # outage. See the phase for what it pins down.
-#
-# Phase 4 runs both readings of #43's open question, because a measurement that
-# can only produce one answer is not a measurement:
-#
-#   * the **asymmetric** specimen -- the switch reports but cannot obey, which
-#     is composed here from two primitives the simulator already has (a device
-#     modelled off the mesh, plus an EVENT injected through the state endpoint).
-#     It is a fixture for the instrument, and emphatically **not** a claim that
-#     the house behaves this way: asymmetry has never been observed, which is
-#     the entire reason #45 measures it rather than defending against it.
-#   * the **intermittent** specimen -- it reports, and it also obeys.
 #
 # ONE CONSTANT IS SHORTENED, AND ONLY ONE, and it is not the one the last run
 # shortened. PROBE_INTERVAL_S is *lengthened* in the deployed copy, so that the
@@ -98,10 +86,8 @@ CENSUS_BUTTON="button.deako_hub_run_census_now"
 DIMMER_PROBED="sensor.zero_dim_test_dimmer_last_probed"
 SWITCH_PROBED="sensor.zero_dim_test_switch_last_probed"
 
-# The three entities #45 adds.
+# The entities #45 adds.
 MARKED="sensor.deako_hub_switches_marked_unreachable"
-ASYMMETRY="sensor.deako_hub_asymmetry_probes"
-ASYM_SEEN="sensor.deako_hub_asymmetry_witnessed"
 DIMMER_OUTCOME="sensor.zero_dim_test_dimmer_last_probe_outcome"
 SWITCH_OUTCOME="sensor.zero_dim_test_switch_last_probe_outcome"
 
@@ -120,9 +106,6 @@ PASS_BUDGET_S=40
 # The mark's whole arc off one census: write, miss at 5s, retry at 35s, second
 # miss at 40s.
 MARK_ARC_S=70
-# Long enough to cover a witness window and a retry, which is how long it would
-# take the measurement to re-mark a switch if it were feeding the detector.
-NO_REMARK_WATCH_S=45
 
 PASSED=0
 FAILED=0
@@ -176,9 +159,9 @@ sed -n '/async def _attempt_pass/,/async def _probe_device/p' "$PROBE_SRC" \
 report $? "the pass asks no question before writing" \
     "_attempt_pass() no longer consults get_last_witness; every device is written to, every pass"
 
-src_grep "$PROBE_SRC" "self._witnessed = len(answered)\$"
+src_grep "$PROBE_SRC" "self._witnessed = counts\[PROBE_ANSWERED\]\$"
 report $? "the pair counts the writes it made, and nothing else" \
-    "witnessed = len(answered), not len(skipped) + len(answered) -- which is what put a switch marked unreachable inside '35 answering'"
+    "only a device that answered its own write is counted; one that was skipped is not -- counting those is what put a switch marked unreachable inside '35 answering'"
 
 src_grep "$DEAKO_SRC" "^RETRY_DELAY_S = $RETRY_DELAY_S\$"
 report $? "the second miss is still brought forward by a single retry" \
@@ -409,8 +392,7 @@ dump_counters() { # dump_counters <heading>
     curl -s "$BASE/api/states" -H "$AUTH" | python3 -c "
 import sys, json
 rows = [e for e in json.load(sys.stdin)
-        if ('probe' in e['entity_id'] or 'asymmetry' in e['entity_id']
-            or 'unreachable' in e['entity_id'] or 'node_status' in e['entity_id']
+        if ('probe' in e['entity_id'] or 'unreachable' in e['entity_id'] or 'node_status' in e['entity_id']
             or e['entity_id'].startswith('light.zero'))]
 for e in sorted(rows, key=lambda r: r['entity_id']):
     extra = {k: v for k, v in e['attributes'].items()
@@ -445,12 +427,12 @@ curl -s -X POST "$BASE/api/config/config_entries/flow/$FLOW_ID" -H "$AUTH" \
 sleep 8
 
 MISSING=""
-for entity in "$MARKED" "$ASYMMETRY" "$ASYM_SEEN" "$DIMMER_OUTCOME" "$SWITCH_OUTCOME"; do
+for entity in "$MARKED" "$DIMMER_OUTCOME" "$SWITCH_OUTCOME"; do
     state=$(ha_state "$entity")
     [ "$state" = "missing" ] && MISSING="$MISSING $entity"
 done
 [ -z "$MISSING" ]; report $? "the new entity types were created" \
-    "${MISSING:-$MARKED, $ASYMMETRY, $ASYM_SEEN, and one outcome sensor per switch}"
+    "${MISSING:-$MARKED, and one outcome sensor per switch}"
 
 START_MARKED=$(ha_state "$MARKED")
 [ "$START_MARKED" = "0" ]; report $? \
@@ -544,20 +526,12 @@ report 0 "the marked count and the probe pair are different readings, as expecte
 dump_counters "with one switch marked"
 
 # ---------------------------------------------------------------------------
-# Phase 3: the asymmetric specimen -- it reports, and it cannot obey.
+# Phase 3: an EVENT clears the mark, and nothing is written in reply.
 # ---------------------------------------------------------------------------
-#
-# The fixture composes two things the simulator already has: the device is
-# modelled off the mesh (deaf to CONTROL, #13's measured behaviour), and an
-# EVENT is injected through the state endpoint. That combination has never been
-# observed in the house. It is here because #45's instrument has to be shown
-# recording *both* answers, and this is the one it cannot get any other way.
 
 echo ""
-echo "== phase 3: an EVENT arrives from a marked switch that cannot obey =="
-P3_ASYM_BEFORE=$(ha_state "$ASYMMETRY")
+echo "== phase 3: an EVENT arrives from a marked switch =="
 P3_CONTROLS_BEFORE=$(controls_for "$SWITCH_UUID")
-P3_PROBED_BEFORE=$(ha_state "$SWITCH_PROBED")
 
 curl -s -X POST "$SIM_HTTP/api/devices/$SWITCH_UUID/state" \
     -H "Content-Type: application/json" -d '{"power": true}' > "$WORK_DIR/event.json"
@@ -566,132 +540,16 @@ report $? "the simulator broadcast an EVENT for the marked switch" \
     "$(cat "$WORK_DIR/event.json")"
 
 CLEAR_S=$(wait_for_state "$SWITCH_NODE" "online" 15)
-[ "$CLEAR_S" != "-1" ]; report $? \
-    "the mark clears on the EVENT, exactly as it did before" \
-    "$SWITCH_NODE=online after ${CLEAR_S}s -- the measurement does not gate the clear, which is the first thing #45 forbids it from doing"
+[ "$CLEAR_S" != "-1" ]; report $? "the mark clears on the EVENT" \
+    "$SWITCH_NODE=online after ${CLEAR_S}s"
 
 sleep $((WITNESS_WINDOW_S + 3))
-P3_ASYM_AFTER=$(ha_state "$ASYMMETRY")
 P3_CONTROLS_AFTER=$(controls_for "$SWITCH_UUID")
-P3_SENT=$((P3_CONTROLS_AFTER - P3_CONTROLS_BEFORE))
-[ "$P3_SENT" -eq 1 ] && [ "$P3_ASYM_AFTER" = "$((P3_ASYM_BEFORE + 1))" ]
-report $? "exactly one CONTROL was sent, and the measurement counted it" \
-    "CONTROLs to this switch=$P3_SENT, $ASYMMETRY ${P3_ASYM_BEFORE}->${P3_ASYM_AFTER} -- one per clear, marked devices only"
+[ "$P3_CONTROLS_AFTER" -eq "$P3_CONTROLS_BEFORE" ]
+report $? "and nothing was written back to the switch" \
+    "CONTROLs to this switch ${P3_CONTROLS_BEFORE}->${P3_CONTROLS_AFTER} -- nobody asked for one"
 
-P3_WITNESSED=$(ha_attr "$ASYMMETRY" witnessed)
-P3_UNWITNESSED=$(ha_attr "$ASYMMETRY" unwitnessed)
-[ "$P3_UNWITNESSED" = "1" ] && [ "$P3_WITNESSED" = "0" ]
-report $? "an unanswered measurement is recorded as unwitnessed" \
-    "witnessed=$P3_WITNESSED unwitnessed=$P3_UNWITNESSED -- this fixture reports but cannot obey, which is #43's asymmetric reading"
-
-# The attribution record. #25's rule is that a probe write leaves one, because
-# such a write is invisible in the recorder: it drives the light to the value
-# Home Assistant already believes, so `light.X` reads the same either side.
-P3_LAST_UUID=$(ha_attr "$ASYMMETRY" last_device_uuid)
-P3_LAST_VALUE=$(ha_attr "$ASYMMETRY" last_value)
-P3_LAST_SEEN=$(ha_attr "$ASYMMETRY" last_witnessed)
-[ "$P3_LAST_UUID" = "$SWITCH_UUID" ] && [ "$P3_LAST_VALUE" = "on" ] \
-    && [ "$P3_LAST_SEEN" = "False" ]
-report $? "the write the measurement sent is attributable" \
-    "last_device_uuid=$P3_LAST_UUID last_value=$P3_LAST_VALUE last_witnessed=$P3_LAST_SEEN -- this is a real CONTROL that can move a light, and without this it would be the one class of write nothing could account for"
-
-P3_PROBED_AFTER=$(ha_state "$SWITCH_PROBED")
-[ "$P3_PROBED_AFTER" = "$P3_PROBED_BEFORE" ]
-report $? "and it leaves the pass's own record alone" \
-    "$SWITCH_PROBED still $P3_PROBED_AFTER -- bumping it would point that timestamp at a write which produced no pass outcome, and $SWITCH_OUTCOME is read against it to know which pass its verdict belongs to"
-
-grep -q "Asymmetry measurement on $SWITCH_UUID" "$HA_DIR/ha.log"
-report $? "and it says so in the log too" \
-    "$(grep -o "Asymmetry measurement on .*" "$HA_DIR/ha.log" | tail -1)"
-
-# The second thing #45 forbids it from doing. An unwitnessed CONTROL through
-# the ordinary path would count a miss, schedule the 30s retry, and re-mark the
-# switch on the retry's own miss. This one must do none of that.
-echo "  watching for ${NO_REMARK_WATCH_S}s to see whether the measurement feeds the detector"
-sleep "$NO_REMARK_WATCH_S"
-P3_STILL=$(ha_state "$SWITCH_NODE")
-P3_MARKED_NOW=$(ha_state "$MARKED")
-[ "$P3_STILL" = "online" ] && [ "$P3_MARKED_NOW" = "0" ]
-report $? "the measurement counted no miss and re-marked nothing" \
-    "$SWITCH_NODE=$P3_STILL and $MARKED=$P3_MARKED_NOW, ${NO_REMARK_WATCH_S}s after an unwitnessed measurement -- longer than a witness window plus the ${RETRY_DELAY_S}s retry, which is how long a re-mark would have taken had this gone through the ordinary command path"
-
-P3_CONTROLS_END=$(controls_for "$SWITCH_UUID")
-[ "$P3_CONTROLS_END" -eq "$P3_CONTROLS_AFTER" ]
-report $? "and it scheduled no retry" \
-    "CONTROLs to this switch unchanged at $P3_CONTROLS_END across the whole watch"
-
-dump_counters "after the asymmetric measurement"
-
-# ---------------------------------------------------------------------------
-# Phase 4: the intermittent specimen -- it reports, and it also obeys.
-# ---------------------------------------------------------------------------
-
-echo ""
-echo "== phase 4: the other reading of #43's open question =="
-echo "  marking the switch again, off the probe's own writes"
-run_census >/dev/null
-REMARK_S=$(wait_for_state "$SWITCH_NODE" "unreachable" "$MARK_ARC_S")
-[ "$REMARK_S" != "-1" ]; report $? "the switch is marked again" \
-    "$SWITCH_NODE=unreachable after ${REMARK_S}s"
-
-echo "  putting it back on the mesh, so that this time it can obey"
-set_unreachable ""
-sleep 1
-
-P4_ASYM_BEFORE=$(ha_state "$ASYMMETRY")
-curl -s -X POST "$SIM_HTTP/api/devices/$SWITCH_UUID/state" \
-    -H "Content-Type: application/json" -d '{"power": false}' >/dev/null
-
-CLEAR2_S=$(wait_for_state "$SWITCH_NODE" "online" 15)
-[ "$CLEAR2_S" != "-1" ]; report $? "the mark clears on the EVENT again" \
-    "$SWITCH_NODE=online after ${CLEAR2_S}s"
-
-sleep $((WITNESS_WINDOW_S + 3))
-P4_ASYM_AFTER=$(ha_state "$ASYMMETRY")
-P4_WITNESSED=$(ha_attr "$ASYMMETRY" witnessed)
-P4_SEEN_STATE=$(ha_state "$ASYM_SEEN")
-[ "$P4_ASYM_AFTER" = "$((P4_ASYM_BEFORE + 1))" ] && [ "$P4_WITNESSED" = "1" ] \
-    && [ "$P4_SEEN_STATE" = "1" ]
-report $? "a measurement the switch answers is recorded as witnessed" \
-    "$ASYMMETRY ${P4_ASYM_BEFORE}->${P4_ASYM_AFTER}, $ASYM_SEEN=$P4_SEEN_STATE -- the instrument can produce both answers, which is what makes it a measurement rather than a foregone conclusion"
-
-# The split has to be two entity STATES, not two attributes. Long-term
-# statistics keep a state and nothing else, and this measurement is read months
-# later by construction -- a marked switch clears only a few times a day.
-python3 -c "
-import subprocess, sys
-# The HA virtualenv, because `websockets` ships with Home Assistant and the
-# system interpreter has no reason to carry it. statistics_during_period and
-# list_statistic_ids are websocket-only -- there is no REST equivalent.
-code = '''
-import asyncio, json, sys, websockets
-
-async def ask():
-    async with websockets.connect(\"ws://127.0.0.1:$HA_PORT/api/websocket\", max_size=None) as w:
-        await w.recv()
-        await w.send(json.dumps({\"type\": \"auth\", \"access_token\": \"$TOKEN\"}))
-        if json.loads(await w.recv()).get(\"type\") != \"auth_ok\":
-            return None
-        await w.send(json.dumps({\"id\": 1, \"type\": \"recorder/list_statistic_ids\"}))
-        while True:
-            m = json.loads(await w.recv())
-            if m.get(\"id\") == 1:
-                return m.get(\"result\", [])
-
-ids = asyncio.run(ask())
-if ids is None:
-    print(\"auth refused\"); sys.exit(1)
-want = {\"$ASYMMETRY\", \"$ASYM_SEEN\"}
-have = {r[\"statistic_id\"] for r in ids} & want
-missing = want - have
-print(\", \".join(sorted(have)) or \"none\", \"| missing:\", \", \".join(sorted(missing)) or \"none\")
-sys.exit(0 if not missing else 1)
-'''
-sys.exit(subprocess.run(['$VENV/bin/python', '-c', code]).returncode)
-" > "$WORK_DIR/lts.txt" 2>&1
-LTS_OK=$?
-report "$LTS_OK" "both halves of the measurement outlive the retention window" \
-    "$(cat "$WORK_DIR/lts.txt") -- a statistics row carries state, sum, change and last_reset and no attributes at all, so a split kept in attributes would purge at 60 days and leave a total that cannot separate intermittent from asymmetric. Measured by asking Home Assistant, after writing a docstring that claimed the opposite"
+dump_counters "after the mark cleared"
 
 # ---------------------------------------------------------------------------
 # Phase 5: the per-switch outcome is in the recorder, not just in memory.
@@ -731,41 +589,6 @@ sys.exit(0 if ok else 1)
 OUTCOME_OK=$?
 report "$OUTCOME_OK" "the recorder holds the per-switch outcome" \
     "$(cat "$WORK_DIR/outcome_history.txt") -- an attribution record that is only right in memory would not answer a question asked hours later, which is the question it exists for"
-
-# Same argument, applied to the measurement's own write. The attributes have to
-# be in the recorder, not merely on the entity now -- and the verdict has to be
-# recoverable, which takes a query parameter the default view does not use.
-python3 -c "
-import json, subprocess, sys
-
-def hist(extra):
-    out = subprocess.run(
-        ['curl', '-s',
-         '$BASE/api/history/period?filter_entity_id=$ASYMMETRY' + extra,
-         '-H', '$AUTH'],
-        capture_output=True, text=True).stdout
-    try:
-        return [p for run in json.loads(out) for p in run]
-    except Exception as exc:
-        print(f'unreadable: {exc}')
-        sys.exit(1)
-
-default_rows = hist('')
-all_rows = hist('&significant_changes_only=0')
-
-writes = [p for p in default_rows if p.get('attributes', {}).get('last_device_uuid')]
-verdicts = [p for p in all_rows
-            if p.get('attributes', {}).get('last_witnessed') is not None]
-
-named = sorted({p['attributes']['last_device'] for p in writes})
-print(f'{len(writes)} write(s) recorded by default, naming {named}; '
-      f'{len(verdicts)} verdict row(s) once significant_changes_only=0 is asked for '
-      f'({len(default_rows)} rows by default vs {len(all_rows)} with the flag)')
-sys.exit(0 if writes and verdicts else 1)
-" > "$WORK_DIR/asym_history.txt"
-ASYM_HIST_OK=$?
-report "$ASYM_HIST_OK" "the recorder holds the write, and the verdict is recoverable" \
-    "$(cat "$WORK_DIR/asym_history.txt") -- the write increments the state so it is an ordinary row, but the verdict lands 5s later as an attribute-only change and the default view collapses it. Found by reading the history by hand and noticing every row said witnessed=None"
 
 # ---------------------------------------------------------------------------
 # Phase 6: what the count does when the hub itself goes away.

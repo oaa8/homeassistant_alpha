@@ -3,6 +3,8 @@ import asyncio
 
 import logging
 import time
+from collections import Counter
+from dataclasses import dataclass
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -124,25 +126,70 @@ RETRY_DELAY_S = 30
 # miss.
 ACK_WINDOW_S = 2
 
-# DEVIATION (wayfinder #43/#45): the asymmetry measurement, and nothing else.
-#
-# #43 left one question that twelve days of history cannot separate. A switch
-# marked `unreachable` that then emits an EVENT has two readings that fit every
-# measurement taken so far:
-#
-#   intermittent -- genuinely reachable for a couple of minutes, then gone
-#   asymmetric   -- it can report but never obey, so `online` was never true
-#
-# The median life of a cleared mark is 2.2 minutes, so the hourly probe will
-# nearly always miss the window. The only instrument that fits inside it is a
-# single CONTROL sent the moment the EVENT lands, and that is all this is.
-#
-# **It defends against nothing.** Asymmetry has never been observed, and this
-# map's rule is that mechanisms are not kept against faults nobody has seen. So
-# it does not gate the clear -- the mark clears on the EVENT, as it already did
-# -- it counts no misses, it can neither set nor lift a mark, and if the
-# measurement comes back empty nothing is built on it.
-ASYMMETRY_WINDOW_S = WITNESS_WINDOW_S
+# DEVIATION (wayfinder #53): how long the reconnect refresh waits for the hub
+# to open a sweep before asking again: quickly at first, then at a rate that
+# will not trouble a hub that is struggling. It never gives up while the
+# connection lasts, because automatic probing is held off until it succeeds.
+RESYNC_REPLY_TIMEOUT_S = 2
+RESYNC_QUICK_ATTEMPTS = 3
+RESYNC_SLOW_INTERVAL_S = 60
+
+PROBE_ANSWERED = "answered"
+PROBE_NO_ANSWER = "no_answer"
+PROBE_NOT_ACKNOWLEDGED = "not_acknowledged"
+
+
+@dataclass
+class ProbeWrite:
+    """One reachability probe that was sent, and what came back for it.
+
+    DEVIATION (wayfinder #53). `sent_at` is taken before the bytes go out, so
+    an EVENT that beats the end of the write still counts as an answer.
+    """
+
+    uuid: str
+    power: bool
+    dim: int | None
+    transaction_id: str
+    sent_at: float
+    acknowledged: bool = False
+    witnessed_at: float | None = None
+
+    def outcome(self) -> str:
+        """Return the verdict. Only meaningful once the window has passed.
+
+        Every device is judged on its own WITNESS_WINDOW_S, wherever it sat in
+        the pass. A command the hub never acknowledged says nothing about the
+        switch, so it is reported apart from one the switch did not answer --
+        and first, because an EVENT heard meanwhile belongs to something else.
+        """
+        if not self.acknowledged:
+            return PROBE_NOT_ACKNOWLEDGED
+        if (
+            self.witnessed_at is not None
+            and self.witnessed_at - self.sent_at <= WITNESS_WINDOW_S
+        ):
+            return PROBE_ANSWERED
+        return PROBE_NO_ANSWER
+
+
+@dataclass
+class _WitnessWindow:
+    """The most recent command to a device, while its EVENT is awaited."""
+
+    transaction_id: str
+    power: bool
+    dim: int | None
+    is_retry: bool
+    opened_at: float
+    task: asyncio.Task | None = None
+
+    def matches(self, power: bool, dim: int | None) -> bool:
+        """Report whether an EVENT carries the state this command asked for."""
+        if self.power != power:
+            return False
+        return not power or None in (self.dim, dim) or self.dim == dim
+
 
 
 class Deako:
@@ -205,7 +252,7 @@ class Deako:
         self.reachability_listeners: list[Callable[[str, bool], None]] = []
         self.unreachable: set[str] = set()
         self.consecutive_misses: dict[str, int] = {}
-        self.pending_witness: dict[str, asyncio.Task] = {}
+        self.pending_witness: dict[str, _WitnessWindow] = {}
         # DEVIATION (wayfinder #26): when the mesh last spoke for each device,
         # on the monotonic clock. The probe decides whether a device answered
         # by asking whether the mesh spoke for it *after* the write went out,
@@ -234,22 +281,29 @@ class Deako:
         self.optimistic_callbacks: dict[str, Callable[[dict | None], None]] = {}
         self.optimistic: set[str] = set()
         self.pending_acks: dict[str, dict] = {}
-        self.witness_transaction: dict[str, str] = {}
         self.dropped_commands = 0
         self.drop_listeners: list[Callable[[], None]] = []
-        # DEVIATION (wayfinder #43/#45): the asymmetry measurement. See
-        # ASYMMETRY_WINDOW_S. Nothing reads these but the sensor that reports
-        # them, and nothing branches on them.
-        self.pending_asymmetry: dict[str, asyncio.Task] = {}
-        self.asymmetry_probes = 0
-        self.asymmetry_witnessed = 0
-        # DEVIATION (wayfinder #45): the attribution record for the write the
-        # measurement sends. Its own, rather than the probe pass's
-        # `last_probed` pair: bumping that would point a timestamp at a write
-        # that produced no pass outcome, and `last_probe_outcome` is read
-        # against it to know which pass a verdict belongs to.
-        self.asymmetry_last: dict[str, Any] | None = None
-        self.asymmetry_listeners: list[Callable[[], None]] = []
+        # DEVIATION (wayfinder #53): what stops an automatic write undoing a
+        # command somebody just gave. One command is on the wire at a time, and
+        # a probe or a retry decides whether it is still wanted only once it
+        # holds this lock -- a check made any earlier can be stale by the time
+        # the bytes leave.
+        self.command_lock = asyncio.Lock()
+        self.queued_commands: Counter[str] = Counter()
+        self.last_command: dict[str, float] = {}
+        # Commands whose own EVENT may still be on its way, oldest first. Kept
+        # apart from `pending_witness`, which only knows the newest: a window
+        # can close while an EVENT for something sent earlier is outstanding.
+        self.unanswered: dict[str, list[_WitnessWindow]] = {}
+        self.retries_allowed = True
+        self.probe_writes: dict[str, ProbeWrite] = {}
+        # DEVIATION (wayfinder #53): what is known on *this* connection. The
+        # cache outlives a socket, so after a reconnect it holds pre-outage
+        # state until each device reports again.
+        self.connection_generation = 0
+        self.fresh_devices: set[str] = set()
+        self.resynced = False
+        self.sweep_opened = asyncio.Event()
 
     def add_connection_listener(
         self, listener: Callable[[bool], None],
@@ -271,6 +325,13 @@ class Deako:
         One listener raising must not cost the others their notification --
         that would leave part of the house looking healthy and part of it not.
         """
+        # DEVIATION (wayfinder #53): nothing learned on another connection is
+        # current on this one. An unfinished sweep goes too, or its timer would
+        # later conclude a sweep that belonged to the dead socket.
+        self.connection_generation += 1
+        self.fresh_devices.clear()
+        self.resynced = False
+        self.cancel_sweep_timer()
         if not connected:
             # DEVIATION (wayfinder #23): a command whose window was still open
             # when the socket died proves nothing about the device -- the EVENT
@@ -469,6 +530,13 @@ class Deako:
         """
         self.optimistic_callbacks[uuid] = callback
 
+    def remove_optimistic_callback(
+        self, uuid: str, callback: Callable[[dict | None], None],
+    ) -> None:
+        """Unregister an optimistic callback (DEVIATION, wayfinder #53)."""
+        if self.optimistic_callbacks.get(uuid) == callback:
+            del self.optimistic_callbacks[uuid]
+
     def apply_optimism(
         self, uuid: str, power: bool, dim: int | None = None,
     ) -> None:
@@ -529,13 +597,30 @@ class Deako:
         if dim is not None:
             self.devices[uuid]["state"]["dim"] = dim
 
-        if "callback" in self.devices[uuid]:
-            self.devices[uuid]["callback"]()
+        self.notify_state_callback(uuid)
+
+    def notify_state_callback(self, uuid: str) -> None:
+        """Tell a device's entity that its witnessed state moved.
+
+        DEVIATION (wayfinder #53): held back while a newer command is on
+        display. The report belongs to an older command, so showing it would
+        flick the light back and forth. The cache has still moved, and the
+        window that is open publishes it either way when it closes.
+        """
+        callback = self.devices[uuid].get("callback")
+        if callback is not None and uuid not in self.optimistic:
+            callback()
 
     def set_state_callback(self, uuid: str, callback) -> None:
         """Add a state update listener."""
         if uuid in self.devices:
             self.devices[uuid]["callback"] = callback
+
+    def remove_state_callback(self, uuid: str, callback) -> None:
+        """Remove a state update listener (DEVIATION, wayfinder #53)."""
+        device = self.devices.get(uuid)
+        if device is not None and device.get("callback") == callback:
+            del device["callback"]
 
     def incoming_json(self, in_data: dict) -> None:
         """Parse incoming socket data which is json."""
@@ -554,7 +639,9 @@ class Deako:
                 else:
                     # support older local api versions
                     dimmable = state.get("dim") is not None
-                self.observe_in_sweep(subdata["uuid"])
+                # DEVIATION (wayfinder #53): recorded first. The last device to
+                # report concludes the sweep, which can release a probe pass,
+                # and that pass must not read the state this message replaces.
                 self.record_device(
                     subdata["name"],
                     subdata["uuid"],
@@ -562,27 +649,17 @@ class Deako:
                     state["power"],
                     state.get("dim"),
                 )
+                self.observe_in_sweep(subdata["uuid"])
             elif in_data["type"] == ResponseType.EVENT:
                 subdata = in_data["data"]
                 state = subdata["state"]
-                # DEVIATION (wayfinder #43/#45): read before witness_device()
-                # clears it, because the whole question is about switches that
-                # were marked at the moment they spoke.
-                was_marked = subdata["target"] in self.unreachable
+                power, dim = state["power"], state.get("dim")
                 # DEVIATION (wayfinder #23): an EVENT is the only message the
                 # mesh sources, so it is the only thing that witnesses a
                 # device. Done before update_state, which returns early for a
                 # device that is not in the cache -- the witness still counts.
-                self.witness_device(subdata["target"])
-                self.update_state(
-                    subdata["target"], state["power"], state.get("dim"),
-                )
-                if was_marked:
-                    # Ordered *after* update_state deliberately: the echo has
-                    # to carry the value this EVENT just brought, not the stale
-                    # one it replaced, or the measurement would fight whatever
-                    # actually moved the light (wayfinder #44).
-                    self.probe_asymmetry(subdata["target"])
+                self.witness_device(subdata["target"], power, dim)
+                self.update_state(subdata["target"], power, dim)
             elif in_data["type"] == ResponseType.CONTROL:
                 # DEVIATION (wayfinder #37/#39): the acknowledgement, which
                 # stock discarded because ResponseType had no member for it.
@@ -611,14 +688,13 @@ class Deako:
         self.devices[uuid]["dimmable"] = dimmable
         self.devices[uuid]["state"]["power"] = power
         self.devices[uuid]["state"]["dim"] = dim
+        self.fresh_devices.add(uuid)
 
         # DEVIATION (O7): stock updated the cache and stopped there, so a
         # DEVICE_FOUND never reached Home Assistant -- the old integration only
         # ever surfaced a refresh through entity property reads. Resyncing on
         # reconnect updates nothing visible without this.
-        callback = self.devices[uuid].get("callback")
-        if callback is not None:
-            callback()
+        self.notify_state_callback(uuid)
 
         # DEVIATION (O10): a first-time device has no per-device callback yet,
         # because nothing has been built to listen for it. Announce it so one
@@ -645,6 +721,7 @@ class Deako:
         # window is the same one find_devices() waits out, because a device
         # that has not reported by then is exactly what a shortfall is.
         self.sweep_timer = asyncio.create_task(self.sweep_window())
+        self.sweep_opened.set()
 
     def observe_in_sweep(self, uuid: str) -> None:
         """Record that this uuid reported in the sweep now open."""
@@ -676,6 +753,7 @@ class Deako:
         changing behaviour.
         """
         self.cancel_sweep_timer()
+        self.resynced = True
         self.last_sweep_reporting = len(self.sweep_observed)
         self.last_sweep_expected = self.sweep_expected
         self.last_sweep_missing = sorted(
@@ -773,6 +851,14 @@ class Deako:
         if entry["task"] is not None:
             entry["task"].cancel()
 
+        probe = self.probe_writes.get(entry["uuid"])
+        if (
+            status == "ok"
+            and probe is not None
+            and probe.transaction_id == transaction_id
+        ):
+            probe.acknowledged = True
+
         if status != "ok":
             # Never observed. The hub answering something other than "ok" is
             # not the same fault as it saying nothing, so it is not counted as
@@ -791,7 +877,12 @@ class Deako:
         # slow update this replaces. That happens when the switch's own EVENT
         # beat the ack, in which case the truth is already on display and a
         # guess must not be written over it.
-        if entry["uuid"] not in self.pending_witness:
+        #
+        # DEVIATION (wayfinder #53): and only for the newest command. A late
+        # acknowledgement of one that has been replaced would otherwise put
+        # the older value back on display.
+        window = self.pending_witness.get(entry["uuid"])
+        if window is None or window.transaction_id != transaction_id:
             _LOGGER.debug(
                 "Not showing the commanded state for %s: nothing is left "
                 "waiting to confirm or revert it", entry["uuid"],
@@ -851,7 +942,7 @@ class Deako:
                 entry["task"].cancel()
         self.pending_acks = {}
 
-    def cancel_witness_for(self, transaction_id: str | None, uuid: str) -> None:
+    def cancel_witness_for(self, transaction_id: str, uuid: str) -> None:
         """Close the witness window this command opened, if it still owns it.
 
         DEVIATION (wayfinder #39). A newer command may have taken the window
@@ -864,24 +955,22 @@ class Deako:
         is exactly what happens when a light is commanded twice in quick
         succession and the hub drops the second one.
         """
-        if self.witness_transaction.get(uuid) != transaction_id:
+        window = self.pending_witness.get(uuid)
+        if window is None or window.transaction_id != transaction_id:
             return
-        self.witness_transaction.pop(uuid, None)
-        pending = self.pending_witness.pop(uuid, None)
-        if pending is not None:
-            pending.cancel()
+        self.close_witness(uuid)
         self.clear_optimism(uuid)
         self.cancel_retry(uuid)
 
-    def watch_for_witness(
-        self, uuid: str, power: bool | None = None, dim: int | None = None,
-        is_retry: bool = False, transaction_id: str | None = None,
+    def open_witness(
+        self, uuid: str, power: bool, dim: int | None, transaction_id: str,
+        is_retry: bool = False,
     ) -> None:
-        """Start the window in which a command has to be witnessed.
+        """Make this command the one whose EVENT is being waited for.
 
-        DEVIATION (wayfinder #23). A second command to the same device
-        restarts the window rather than opening a second one: the question is
-        always "was the most recent thing we asked for carried out", and the
+        DEVIATION (wayfinder #23). A second command to the same device replaces
+        the window rather than opening a second one: the question is always
+        "was the most recent thing we asked for carried out", and the
         acknowledgement cannot answer it -- the hub answers `status: "ok"` in
         ~110ms for a device that has been out of the wall for months.
 
@@ -891,30 +980,71 @@ class Deako:
         that retry exists to confirm a miss, and a newer command asks the
         question again more directly.
 
-        The transaction id rides along too (wayfinder #39), so that a command
-        the hub turns out never to have taken can withdraw its own window
-        without disturbing a newer one.
+        DEVIATION (wayfinder #53): opened *before* the bytes go out, for the
+        same reason register_ack is, and with its clock started separately by
+        arm_witness once they have. Opened afterwards, an answer that arrived
+        during the write found no window, and the one then opened could only
+        ever expire as a miss.
         """
-        existing = self.pending_witness.pop(uuid, None)
-        if existing is not None:
-            existing.cancel()
+        self.close_witness(uuid)
         self.cancel_retry(uuid)
-        if transaction_id is not None:
-            self.witness_transaction[uuid] = transaction_id
-        else:
-            self.witness_transaction.pop(uuid, None)
-        self.pending_witness[uuid] = asyncio.create_task(
-            self.witness_window(uuid, power, dim, is_retry)
+        window = _WitnessWindow(
+            transaction_id, power, dim, is_retry, time.monotonic(),
         )
+        self.pending_witness[uuid] = window
+        self.unanswered[uuid] = [*self.still_unanswered(uuid), window]
 
-    async def witness_window(
-        self, uuid: str, power: bool | None = None, dim: int | None = None,
-        is_retry: bool = False,
-    ) -> None:
+    def still_unanswered(self, uuid: str) -> list[_WitnessWindow]:
+        """Return the commands to this device an EVENT could still be for."""
+        now = time.monotonic()
+        return [
+            window for window in self.unanswered.get(uuid, ())
+            if now - window.opened_at < WITNESS_WINDOW_S
+        ]
+
+    def settle_older_command(
+        self, uuid: str, power: bool, dim: int | None,
+    ) -> bool:
+        """Match an EVENT to a command, reporting whether it was an older one.
+
+        DEVIATION (wayfinder #53). The newest command gets first claim. Each
+        EVENT answers one command, so the rest stay outstanding.
+        """
+        newest = self.pending_witness.get(uuid)
+        unanswered = self.still_unanswered(uuid)
+        self.unanswered[uuid] = unanswered
+        if newest is not None and newest.matches(power, dim):
+            if newest in unanswered:
+                unanswered.remove(newest)
+            return False
+        for window in unanswered:
+            if window.matches(power, dim):
+                unanswered.remove(window)
+                return newest is not None
+        return False
+
+    def arm_witness(self, uuid: str, transaction_id: str) -> None:
+        """Start the clock on a command that has actually left (#53)."""
+        window = self.pending_witness.get(uuid)
+        if (
+            window is None
+            or window.transaction_id != transaction_id
+            or window.task is not None
+        ):
+            return
+        window.task = asyncio.create_task(self.witness_window(uuid, window))
+
+    def close_witness(self, uuid: str) -> _WitnessWindow | None:
+        """Stop waiting for this device's EVENT, returning what was open."""
+        window = self.pending_witness.pop(uuid, None)
+        if window is not None and window.task is not None:
+            window.task.cancel()
+        return window
+
+    async def witness_window(self, uuid: str, window: _WitnessWindow) -> None:
         """Count a miss if the commanded change is never witnessed."""
         await asyncio.sleep(WITNESS_WINDOW_S)
         self.pending_witness.pop(uuid, None)
-        self.witness_transaction.pop(uuid, None)
         # DEVIATION (wayfinder #37/#39): the same expiry that counts a miss
         # gives up the optimistic value. Nothing new is scheduled for it: a
         # healthy light confirms at 2.4s worst case, so this only fires when
@@ -946,14 +1076,16 @@ class Deako:
         # somebody next reaches for that light. Never after a retry's own miss:
         # that one either marks the device above or leaves the count where a
         # third command would be a third question, not a confirmation.
-        if not is_retry and power is not None and uuid not in self.unreachable:
-            self.schedule_retry(uuid, power, dim)
+        if not window.is_retry and uuid not in self.unreachable:
+            self.schedule_retry(uuid, window.power, window.dim)
 
     def schedule_retry(
         self, uuid: str, power: bool, dim: int | None,
     ) -> None:
         """Re-ask, once, in RETRY_DELAY_S (DEVIATION, wayfinder #26)."""
         self.cancel_retry(uuid)
+        if not self.retries_allowed:
+            return
         self.pending_retry[uuid] = asyncio.create_task(
             self.retry_command(uuid, power, dim)
         )
@@ -969,28 +1101,49 @@ class Deako:
         task, cancelled by witness_device), the device was condemned by some
         other route, or the hub went away -- in which case a send would fail
         and, worse, a failed send is not evidence about the device.
+
+        DEVIATION (wayfinder #53): a retry repeats an old request, so it also
+        gives way to a newer command already waiting to go out. It stays in
+        `pending_retry` until it holds the lock, so a probe cannot slip in
+        ahead of it and take its place.
         """
         await asyncio.sleep(RETRY_DELAY_S)
-        self.pending_retry.pop(uuid, None)
-        if uuid in self.unreachable:
-            return
-        if not self.is_connected():
-            _LOGGER.debug(
-                "Not retrying %s: there is no connection to the hub", uuid,
+        async with self.command_lock:
+            self.pending_retry.pop(uuid, None)
+            if uuid in self.unreachable:
+                return
+            if self.has_pending_command(uuid):
+                _LOGGER.debug("Not retrying %s: it has a newer command", uuid)
+                return
+            if not self.is_connected():
+                _LOGGER.debug(
+                    "Not retrying %s: there is no connection to the hub", uuid,
+                )
+                return
+            _LOGGER.info(
+                "Re-sending the unwitnessed command to %s to confirm the miss",
+                uuid,
             )
-            return
-        _LOGGER.info(
-            "Re-sending the unwitnessed command to %s to confirm the miss",
-            uuid,
-        )
-        if not await self.send_command(uuid, power, dim, is_retry=True):
-            _LOGGER.warning("Could not re-send the command to %s", uuid)
+            if not await self.write_command(
+                uuid, power, dim, str(uuid4()), is_retry=True,
+            ):
+                _LOGGER.warning("Could not re-send the command to %s", uuid)
 
     def cancel_retry(self, uuid: str) -> None:
         """Drop a pending retry for this device (wayfinder #26)."""
         pending = self.pending_retry.pop(uuid, None)
         if pending is not None:
             pending.cancel()
+
+    def stop_retries(self) -> None:
+        """Send nothing more on our own account (DEVIATION, wayfinder #53).
+
+        For Home Assistant shutting down, where the connection stays up until
+        the process ends but a light must not move once nobody is watching.
+        """
+        self.retries_allowed = False
+        for uuid in list(self.pending_retry):
+            self.cancel_retry(uuid)
 
     def get_last_witness(self, uuid: str) -> float | None:
         """Return when the mesh last spoke for this device, or None.
@@ -1002,24 +1155,35 @@ class Deako:
         """
         return self.last_witness.get(uuid)
 
-    def witness_device(self, uuid: str) -> None:
+    def witness_device(
+        self, uuid: str, power: bool, dim: int | None = None,
+    ) -> None:
         """Record that the mesh has spoken for this device (wayfinder #23).
 
         Any EVENT counts, from any source -- our own command, another hub, or
         somebody pressing the switch on the wall. All three prove the same
         thing: something reached this device and it answered for itself.
+
+        DEVIATION (wayfinder #53): it does not always answer the command we are
+        waiting on. When two commands follow each other closely, the first
+        EVENT belongs to the older one, and letting it close the newer
+        command's window lost that command its retry and reported it settled
+        while it was still in flight.
         """
-        self.last_witness[uuid] = time.monotonic()
-        pending = self.pending_witness.pop(uuid, None)
-        if pending is not None:
-            pending.cancel()
-        self.witness_transaction.pop(uuid, None)
-        # The truth has arrived and update_state() is about to write it, so
-        # there is no longer anything optimistic on display (wayfinder #39).
-        self.optimistic.discard(uuid)
-        # A retry only exists to confirm a miss, and this is the answer it was
-        # waiting for (wayfinder #26).
-        self.cancel_retry(uuid)
+        now = time.monotonic()
+        self.last_witness[uuid] = now
+        probe = self.probe_writes.get(uuid)
+        if probe is not None and probe.witnessed_at is None:
+            probe.witnessed_at = now
+
+        if not self.settle_older_command(uuid, power, dim):
+            self.close_witness(uuid)
+            # The truth has arrived and update_state() is about to write it, so
+            # there is no longer anything optimistic on display (wayfinder #39).
+            self.optimistic.discard(uuid)
+            # A retry only exists to confirm a miss, and this is the answer it
+            # was waiting for (wayfinder #26).
+            self.cancel_retry(uuid)
         self.consecutive_misses.pop(uuid, None)
         if uuid in self.unreachable:
             self.unreachable.discard(uuid)
@@ -1038,10 +1202,9 @@ class Deako:
         heard. The next connection re-enumerates and the probe's own governor
         decides when to ask again.
         """
-        for task in self.pending_witness.values():
-            task.cancel()
-        self.pending_witness = {}
-        self.witness_transaction = {}
+        for uuid in list(self.pending_witness):
+            self.close_witness(uuid)
+        self.unanswered = {}
         # Nothing is left to revert these, so they are given up now rather
         # than left showing a commanded value forever (wayfinder #39).
         for uuid in list(self.optimistic):
@@ -1049,148 +1212,6 @@ class Deako:
         for task in self.pending_retry.values():
             task.cancel()
         self.pending_retry = {}
-        # The asymmetry measurement goes too (wayfinder #45): its command was
-        # in flight on a socket that died, so it is not evidence either way.
-        for task in self.pending_asymmetry.values():
-            task.cancel()
-        self.pending_asymmetry = {}
-
-    # -- the asymmetry measurement (DEVIATION, wayfinder #43/#45) -----------
-
-    def add_asymmetry_listener(self, listener: Callable[[], None]) -> None:
-        """Register a listener for the asymmetry counts moving."""
-        if listener not in self.asymmetry_listeners:
-            self.asymmetry_listeners.append(listener)
-
-    def remove_asymmetry_listener(self, listener: Callable[[], None]) -> None:
-        """Unregister an asymmetry listener."""
-        if listener in self.asymmetry_listeners:
-            self.asymmetry_listeners.remove(listener)
-
-    def notify_asymmetry_listeners(self) -> None:
-        """Tell whoever reports the measurement that it moved."""
-        for listener in list(self.asymmetry_listeners):
-            try:
-                listener()
-            except Exception as exc:  # pylint: disable=broad-exception-caught
-                _LOGGER.error("Asymmetry listener failed: %s", exc)
-
-    def get_asymmetry_counts(self) -> tuple[int, int]:
-        """Return (probes sent, probes witnessed) for the measurement."""
-        return self.asymmetry_probes, self.asymmetry_witnessed
-
-    def get_asymmetry_last(self) -> dict[str, Any] | None:
-        """Return the attribution record for the most recent measurement.
-
-        DEVIATION (wayfinder #45). `witnessed` is None while the window is
-        still open, which is a different fact from a measurement that came back
-        unwitnessed -- and the running counts, not this, are the tally.
-        """
-        return self.asymmetry_last
-
-    def probe_asymmetry(self, uuid: str) -> None:
-        """Ask a just-spoken marked switch whether it can also obey.
-
-        DEVIATION (wayfinder #43/#45). See ASYMMETRY_WINDOW_S for why this
-        exists and what it is forbidden from doing.
-
-        One command per clear, on marked devices only -- so roughly one extra
-        write an hour in this house, against the 37 the hourly pass already
-        sends. A second EVENT arriving while one is still in flight is not a
-        second question, so it is ignored rather than stacked.
-        """
-        if uuid in self.pending_asymmetry:
-            return
-        if not self.is_connected():
-            return
-        self.pending_asymmetry[uuid] = asyncio.create_task(
-            self.asymmetry_probe(uuid)
-        )
-
-    async def asymmetry_probe(self, uuid: str) -> None:
-        """Send one CONTROL and record only whether it was witnessed.
-
-        DEVIATION (wayfinder #43/#45).
-
-        The echo is the device's own cache, refreshed by the EVENT that
-        triggered this a moment ago, so this cannot drive a light anywhere it
-        did not just report being. That ordering is the whole safety argument
-        and it is asserted by where probe_asymmetry() is called from.
-
-        Sent with `observe_only`, which is what keeps this a measurement: no
-        witness window opens, so no miss is counted, no retry is scheduled, and
-        nothing here can set or lift a mark. The verdict is read from
-        `last_witness` afterwards instead -- the same evidence the probe's own
-        pass uses, read without arming the machinery that acts on it.
-
-        **It is a write, so it is attributable** (wayfinder #45). This is a
-        second writer to the mesh, and #25's rule is that a probe write leaves
-        a record, because such a write is invisible in the recorder -- it
-        drives the light to the value Home Assistant already believes. The
-        record is its own rather than the pass's `last_probed` pair, which
-        would otherwise point at a write that produced no pass outcome, and is
-        written at the send rather than on completion, so a restart inside the
-        window cannot take the evidence of the write with it.
-        """
-        try:
-            state = self.get_state(uuid) or {}
-            power = bool(state.get("power", False))
-            # Same rule as the pass: a dim only ever travels with `on`.
-            dim = state.get("dim") if power else None
-
-            sent_at = time.monotonic()
-            if not await self.send_command(
-                uuid, power, dim, observe_only=True,
-            ):
-                _LOGGER.debug(
-                    "Could not measure asymmetry on %s: the command did not "
-                    "leave", uuid,
-                )
-                return
-
-            self.asymmetry_probes += 1
-            # Written and published *here*, the moment the bytes are away,
-            # rather than reconstructed when the window closes (wayfinder #45,
-            # following #25's rule for the probe pass's own record). This is a
-            # command that can physically move a light, and it is invisible in
-            # the recorder for the same reason the pass's writes are -- it
-            # drives the light to the value Home Assistant already believes. A
-            # record written only on completion would be lost by a restart
-            # inside the window, which is exactly when somebody would later ask
-            # what moved a light.
-            record: dict[str, Any] = {
-                "uuid": uuid,
-                "name": self.get_name(uuid),
-                "power": power,
-                "dim": dim,
-                "witnessed": None,
-            }
-            self.asymmetry_last = record
-            self.notify_asymmetry_listeners()
-
-            await asyncio.sleep(ASYMMETRY_WINDOW_S)
-
-            seen = self.last_witness.get(uuid)
-            witnessed = seen is not None and seen >= sent_at
-            if witnessed:
-                self.asymmetry_witnessed += 1
-            record["witnessed"] = witnessed
-            _LOGGER.warning(
-                "Asymmetry measurement on %s: it reported, and the CONTROL "
-                "sent straight back at it was %s (%i of %i witnessed so far)",
-                uuid,
-                "witnessed" if witnessed else "NOT witnessed",
-                self.asymmetry_witnessed,
-                self.asymmetry_probes,
-            )
-            # A measurement on another device may have started meanwhile and
-            # taken the slot, in which case the newer write is the one worth
-            # showing. The verdict is not lost -- it is in the counts and in
-            # the line above.
-            if self.asymmetry_last is record:
-                self.notify_asymmetry_listeners()
-        finally:
-            self.pending_asymmetry.pop(uuid, None)
 
     async def connect(self) -> None:
         """Initiate the connection sequence."""
@@ -1229,11 +1250,48 @@ class Deako:
         fall through immediately; it would look like a resync while waiting for
         nothing. This sends the request and lets the DEVICE_FOUND responses
         land through record_device(), which now notifies listeners.
+
+        DEVIATION (wayfinder #53): asked again if the hub does not start a
+        sweep, because automatic probing waits for this one to conclude.
         """
-        _LOGGER.info("Requesting device list to resync state after connect")
-        success = await self.connection_manager.send_get_device_list()
-        if not success:
-            _LOGGER.warning("Could not request device list on connect")
+        generation = self.connection_generation
+        attempt = 0
+        while True:
+            attempt += 1
+            _LOGGER.info("Requesting device list to resync state after connect")
+            self.sweep_opened.clear()
+            if not await self.connection_manager.send_get_device_list():
+                _LOGGER.warning("Could not request device list on connect")
+                return
+            try:
+                await asyncio.wait_for(
+                    self.sweep_opened.wait(),
+                    RESYNC_REPLY_TIMEOUT_S if attempt < RESYNC_QUICK_ATTEMPTS
+                    else RESYNC_SLOW_INTERVAL_S,
+                )
+                return
+            except asyncio.TimeoutError:
+                if (
+                    not self.is_connected()
+                    or generation != self.connection_generation
+                ):
+                    return
+            if attempt == RESYNC_QUICK_ATTEMPTS:
+                _LOGGER.warning(
+                    "The hub is not answering requests for its device list. "
+                    "State may be out of date, and automatic probing is held "
+                    "off, until it does",
+                )
+
+    async def refresh_stale_devices(self) -> None:
+        """Ask again for devices that have not reported on this connection.
+
+        DEVIATION (wayfinder #53): a sweep can conclude short. Without this,
+        whatever it missed would go unprobed until the next reconnect.
+        """
+        if self.fresh_devices >= self.devices.keys():
+            return
+        await self.connection_manager.send_get_device_list()
 
     def get_devices(self) -> dict:
         """Get the devices that have been recorded."""
@@ -1310,52 +1368,132 @@ class Deako:
 
     async def send_command(
         self, uuid: str, power: bool, dim: int | None = None,
-        is_retry: bool = False, observe_only: bool = False,
+    ) -> bool:
+        """Send a command somebody asked for, reporting whether it left.
+
+        DEVIATION (wayfinder #53): counted as pending from the moment it is
+        asked for, not from when it reaches the wire, so an automatic write
+        that is ahead of it in the queue can see it coming and stand down.
+        """
+        self.queued_commands[uuid] += 1
+        try:
+            async with self.command_lock:
+                return await self.write_command(uuid, power, dim, str(uuid4()))
+        finally:
+            self.queued_commands[uuid] -= 1
+            if not self.queued_commands[uuid]:
+                del self.queued_commands[uuid]
+
+    def has_pending_command(self, uuid: str) -> bool:
+        """Report whether a command to this device is still unsettled.
+
+        DEVIATION (wayfinder #53). While it is, the cached state is the state
+        from *before* that command, and echoing it would undo what was asked.
+
+        The last clause covers what the others cannot: commands in quick
+        succession, or one whose acknowledgement was lost, can leave no window
+        open while an EVENT is still on its way.
+        """
+        last = self.last_command.get(uuid)
+        return (
+            uuid in self.queued_commands
+            or uuid in self.pending_witness
+            or uuid in self.pending_retry
+            or uuid in self.optimistic
+            or any(e["uuid"] == uuid for e in self.pending_acks.values())
+            or (
+                last is not None
+                and time.monotonic() - last < WITNESS_WINDOW_S
+            )
+        )
+
+    async def probe_device(
+        self, uuid: str, generation: int,
+    ) -> ProbeWrite | None:
+        """Echo a device's reported state back at it, if that is safe now.
+
+        DEVIATION (wayfinder #53). Returns None, having sent nothing, when the
+        cached state is not known to be current: a command is still unsettled,
+        or the device has not reported since this connection was made. Both are
+        checked under the lock, and the state read there too, so nothing can
+        change between deciding and writing. `generation` is the connection the
+        pass began on, and is checked with them: waiting for the lock can
+        outlast it.
+        """
+        async with self.command_lock:
+            if generation != self.connection_generation:
+                raise DeviceCommandError("the connection to the hub changed")
+            if (
+                uuid not in self.fresh_devices
+                or self.has_pending_command(uuid)
+            ):
+                return None
+            state = self.get_state(uuid) or {}
+            power = bool(state.get("power", False))
+            write = ProbeWrite(
+                uuid=uuid,
+                power=power,
+                # Only ever alongside `power: true`. Home Assistant's own
+                # turn_off sends no dim, and a dim carried on an off command is
+                # a brightness somebody did not ask for.
+                dim=state.get("dim") if power else None,
+                transaction_id=str(uuid4()),
+                sent_at=time.monotonic(),
+            )
+            self.probe_writes[uuid] = write
+            if not await self.write_command(
+                uuid, write.power, write.dim, write.transaction_id,
+                is_probe=True,
+            ):
+                raise DeviceCommandError("the connection to the hub went away")
+            return write
+
+    # pylint: disable-next=too-many-arguments
+    async def write_command(
+        self, uuid: str, power: bool, dim: int | None, transaction_id: str,
+        is_retry: bool = False, is_probe: bool = False,
     ) -> bool:
         """Put one CONTROL on the wire and start watching for its answers.
+
+        The caller holds `command_lock`.
 
         DEVIATION (wayfinder #39). Two answers are now expected, and they are
         different questions: the hub's acknowledgement, which says the command
         was taken and drives the optimistic UI update, and the switch's EVENT,
         which says the light actually moved (wayfinder #23).
-
-        `observe_only` (wayfinder #45) opens neither. The ack is still
-        correlated -- whether the *hub* took a command is a fact about the hub,
-        and the drop counter should not develop a blind spot -- but no witness
-        window opens, so the command counts no miss against the device, starts
-        no retry, and cannot set or lift a mark. It also shows nothing
-        optimistically, because acknowledge_command() only does that while a
-        witness window is open to take it back again. Used by the asymmetry
-        measurement, which must observe the detector without feeding it.
         """
-        transaction_id = str(uuid4())
-        # Registered before the send, armed after it: see register_ack.
+        generation = self.connection_generation
+        # Both registered before the send and armed after it: see register_ack
+        # and open_witness.
         self.register_ack(transaction_id, uuid, power, dim)
-        sent = await self.connection_manager.send_state_change(
-            uuid, power, dim, transaction_id=transaction_id,
-        )
-        if not sent:
-            # A command that never left the machine is not a dropped command,
-            # and it is not evidence about the device either.
-            self.discard_pending_ack(transaction_id)
-            return False
-
-        if not self.is_connected():
-            # The socket died while this was going out. Whether the bytes
-            # landed is unknowable, so nothing is counted and nothing is
+        self.open_witness(uuid, power, dim, transaction_id, is_retry)
+        if not is_probe:
+            self.last_command[uuid] = time.monotonic()
+        sent = False
+        try:
+            sent = await self.connection_manager.send_state_change(
+                uuid, power, dim, transaction_id=transaction_id,
+            )
+            # The socket may have died while this was going out. Whether the
+            # bytes landed is unknowable, so nothing is counted and nothing is
             # watched -- the same reasoning void_pending_witnesses() runs on,
             # applied to the one command that was mid-flight when it ran.
-            self.discard_pending_ack(transaction_id)
-            return False
-
-        self.arm_ack_window(transaction_id)
-        if not observe_only:
-            # DEVIATION (wayfinder #23): the command that just left is the
-            # probe. Started only once the bytes are away, so a send that never
-            # happened is not counted against the device. The command travels
-            # with the window (wayfinder #26) so a first miss can be re-asked.
-            self.watch_for_witness(uuid, power, dim, is_retry, transaction_id)
-        return True
+            sent = (
+                sent
+                and self.is_connected()
+                and generation == self.connection_generation
+            )
+        finally:
+            # Also reached when the caller is cancelled mid-write. A command
+            # that never left the machine is not a dropped command, and it is
+            # not evidence about the device either.
+            if not sent:
+                self.discard_pending_ack(transaction_id)
+                self.cancel_witness_for(transaction_id, uuid)
+        if sent:
+            self.arm_ack_window(transaction_id)
+            self.arm_witness(uuid, transaction_id)
+        return sent
 
     def get_name(self, uuid: str) -> str | None:
         """Get a device's name by uuid."""

@@ -13,6 +13,12 @@ from ._socket import _SocketConnection
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
 
+# DEVIATION (wayfinder #53): commands now go out one at a time, so a write that
+# never finishes would hold up every light rather than just its own. A few
+# dozen bytes only block when the hub has stopped reading altogether.
+SEND_TIMEOUT_S = 5
+
+
 class UnknownStateException(Exception):
     """Unknown state."""
 
@@ -98,7 +104,18 @@ class _Connection:
         """
         _LOGGER.debug("[%s] Sending data: %s", self.address, data_to_send)
         try:
-            await self.socket.send_bytes(str.encode(data_to_send))
+            async with asyncio.timeout(SEND_TIMEOUT_S):
+                await self.socket.send_bytes(str.encode(data_to_send))
+        except TimeoutError:
+            _LOGGER.error(
+                "[%s] The hub stopped reading; dropping the connection",
+                self.format_name(),
+            )
+            self.state = ConnectionState.ERROR
+            # Part of a message may be on the wire, so this socket cannot be
+            # used again even if the hub starts reading.
+            self.close()
+            return False
         except Exception as exc:  # pylint: disable=broad-exception-caught
             _LOGGER.error("Error sending data: %s", exc)
             self.state = ConnectionState.ERROR

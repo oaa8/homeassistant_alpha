@@ -883,7 +883,7 @@ GOV_CONTROLS_AFTER=$(controls_for "")
 [ "$GOV_CONTROLS_AFTER" -eq "$GOV_CONTROLS_BEFORE" ] \
     && [ "$GOV_PASS_AFTER" = "$GOV_PASS_BEFORE" ]
 report $? "the governor survives the restart, so a restart is not a free pass" \
-    "CONTROLs ${GOV_CONTROLS_BEFORE}->${GOV_CONTROLS_AFTER} and last pass still $GOV_PASS_AFTER, ${FIRST_PASS_DELAY_S}s+ after a restart -- the prober took the interval back from the hub's own restored reading"
+    "CONTROLs ${GOV_CONTROLS_BEFORE}->${GOV_CONTROLS_AFTER} and last pass still $GOV_PASS_AFTER, ${FIRST_PASS_DELAY_S}s+ after a restart -- the prober remembers when it last began a pass"
 
 grep -q "the next one is held for another" "$HA_DIR/ha.log"
 report $? "and it says how long it is holding the next pass" \

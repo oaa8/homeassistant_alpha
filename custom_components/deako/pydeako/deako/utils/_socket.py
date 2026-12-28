@@ -32,7 +32,7 @@ class _SocketConnection:
         self.sock.setblocking(False)
         _LOGGER.info("Connecting to %s", self.address)
         address, port = self.address.split(":")
-        await self.loop.sock_connect(self.sock, (address, port))
+        await self.loop.sock_connect(self.sock, (address, int(port)))
 
     def close_socket(self) -> None:
         """Close socket."""

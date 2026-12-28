@@ -16,11 +16,9 @@ import logging
 
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.restore_state import RestoreEntity
 
 from .binary_sensor import hub_device_info
 from .const import PROBE_DATA
@@ -39,14 +37,15 @@ async def async_setup_entry(
     add_entities([DeakoProbeSwitch(prober, config)])
 
 
-class DeakoProbeSwitch(SwitchEntity, RestoreEntity):
+class DeakoProbeSwitch(SwitchEntity):
     """Whether the hourly reachability probe runs on its own.
 
-    **Default on, and restored across restarts.** Defaulting off would ship the
-    decision #25 made and then not take it; restoring is what makes turning it
-    off mean anything, since a setting that quietly comes back at the next
-    Home Assistant restart is worse than no setting at all -- it would look
-    respected and not be.
+    **Default on, and remembered across restarts.** Defaulting off would ship
+    the decision #25 made and then not take it; remembering is what makes
+    turning it off mean anything, since a setting that quietly comes back at
+    the next Home Assistant restart is worse than no setting at all -- it would
+    look respected and not be. The answer is kept in the integration's own
+    storage (wayfinder #53), so it holds even while this entity is disabled.
 
     Turning it off is a real risk, which is why the hub's last-probe-pass
     timestamp exists: with the probe off, every node status reads `online`
@@ -66,7 +65,11 @@ class DeakoProbeSwitch(SwitchEntity, RestoreEntity):
         self.prober = prober
         self._attr_unique_id = f"{entry.entry_id}_probe_enabled"
         self._attr_device_info = hub_device_info(entry)
-        self._attr_is_on = prober.enabled
+
+    @property
+    def is_on(self) -> bool:
+        """Return whether automatic passes are allowed."""
+        return self.prober.enabled
 
     @property
     def available(self) -> bool:
@@ -78,22 +81,9 @@ class DeakoProbeSwitch(SwitchEntity, RestoreEntity):
         """
         return True
 
-    async def async_added_to_hass(self) -> None:
-        """Restore the last answer, or default to on if there is none."""
-        await super().async_added_to_hass()
-        last_state = await self.async_get_last_state()
-        if last_state is not None and last_state.state in (STATE_ON, STATE_OFF):
-            self._attr_is_on = last_state.state == STATE_ON
-        self.prober.set_enabled(bool(self._attr_is_on))
-        _LOGGER.debug(
-            "The reachability probe starts %s",
-            "on" if self._attr_is_on else "off (restored)",
-        )
-
     async def async_turn_on(self, **kwargs: object) -> None:
         """Let automatic passes run again."""
-        self._attr_is_on = True
-        self.prober.set_enabled(True)
+        await self.prober.async_set_enabled(True)
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: object) -> None:
@@ -103,6 +93,5 @@ class DeakoProbeSwitch(SwitchEntity, RestoreEntity):
         would leave part of the house probed and the census counts describing
         nothing in particular, and the pass is over in well under a minute.
         """
-        self._attr_is_on = False
-        self.prober.set_enabled(False)
+        await self.prober.async_set_enabled(False)
         self.async_write_ha_state()

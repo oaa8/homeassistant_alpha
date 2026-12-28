@@ -68,7 +68,9 @@ deako_simulator/       # Main package source code
 
 tests/                # Test suite
 ├── conftest.py       # Pytest configuration and fixtures
+├── fake_hub.py       # Scripted hub for tests about timing
 ├── test_*.py         # Test files organized by module
+├── ha/               # Integration tests that need a real Home Assistant
 
 specs/001-deako-hub-simulator/  # Design documentation
 ├── spec.md           # Functional requirements
@@ -106,6 +108,32 @@ pytest -s
 # Run in parallel (requires pytest-xdist)
 pytest -n auto
 ```
+
+### Testing the Home Assistant Integration
+
+`tests/test_probe_collisions.py` drives the shipped driver and reachability
+probe against a scripted hub on loopback. It needs nothing extra and runs with
+the rest of the suite.
+
+`tests/ha/` runs the integration inside a real Home Assistant, which installs on
+Linux only (WSL works). Without it, those tests report one skip and say why.
+
+```bash
+# Once. Pick the release of the test package that matches your Home Assistant.
+uv venv --python 3.14 ~/deako-pytest
+uv pip install --python ~/deako-pytest/bin/python \
+    pytest-homeassistant-custom-component==0.13.357
+# Again with Home Assistant's own version pins, which the package leaves out.
+uv pip install --python ~/deako-pytest/bin/python \
+    -c ~/deako-pytest/lib/python3.14/site-packages/homeassistant/package_constraints.txt \
+    habluetooth
+
+# Every time, from the repository root.
+~/deako-pytest/bin/python -m pytest -c tests/ha/pytest.ini tests/ha
+```
+
+Neither suite discovers or advertises anything on the network, and neither may
+be pointed at a real hub: any command it sends moves a real light.
 
 ### Test Coverage Requirements
 
