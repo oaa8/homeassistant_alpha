@@ -27,6 +27,7 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.deako import probe
 from custom_components.deako.const import DOMAIN, PROBE_DATA
+from custom_components.deako.probe_store import DeakoProbeStore
 from custom_components.deako.pydeako.deako import _deako as driver
 
 DIMMER, SWITCH = "dimmer", "switch"
@@ -108,18 +109,28 @@ async def test_a_probe_turned_off_stays_off_when_its_switch_is_disabled(hass, en
 async def test_reloading_during_a_pass_does_not_earn_another(
     hass, entry, hub, monkeypatch,
 ):
+    monkeypatch.setattr(probe, "PASS_SETTLE_S", 0.2)
+    await set_up(hass, entry)
+    prober(hass).request_census()
+    await until(lambda: prober(hass).last_pass_at)
+    outcome = f"sensor.light_{hub.commands[0][0]}_last_probe_outcome"
+    await until(lambda: hass.states.get(outcome).state == "answered")
+
     monkeypatch.setattr(probe, "FIRST_PASS_DELAY_S", 0)
     monkeypatch.setattr(probe, "PROBE_SPACING_S", 0.5)
-    await set_up(hass, entry)
-    await until(lambda: hub.commands)
+    await until(lambda: not prober(hass)._client.pending_witness)
+    prober(hass)._client.last_command.clear()
+    prober(hass)._next_due = 0
+    prober(hass)._wake.set()
+    await until(lambda: len(hub.commands) == 3)
     await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     await asyncio.sleep(0.7)
 
-    assert len(hub.commands) == 1
-    probed = hub.commands[0][0]
-    outcome = hass.states.get(f"sensor.light_{probed}_last_probe_outcome")
-    assert outcome.state == "unknown"
+    assert len(hub.commands) == 3
+    assert hass.states.get(outcome).state == "unknown", (
+        "the earlier verdict does not belong to the write that was cut short"
+    )
 
 
 async def test_the_budget_belongs_to_the_hub_it_was_spent_on(hass, entry, hub):
@@ -134,7 +145,6 @@ async def test_the_budget_belongs_to_the_hub_it_was_spent_on(hass, entry, hub):
         )
         await hass.async_block_till_done()
         assert prober(hass)._settings.last_attempt_at is None
-
         await hass.config_entries.async_unload(entry.entry_id)
         hass.config_entries.async_update_entry(
             entry, data={"ip_address": "127.0.0.1", "port": hub.port},
@@ -143,6 +153,29 @@ async def test_the_budget_belongs_to_the_hub_it_was_spent_on(hass, entry, hub):
         assert prober(hass)._settings.last_attempt_at is not None
     finally:
         await other.stop()
+
+
+async def test_the_budget_survives_respelling_the_host_name(hass):
+    before = DeakoProbeStore(hass, "entry", "DEAKO.local.:23")
+    await before.async_record_attempt(dt_util.utcnow())
+    after = DeakoProbeStore(hass, "entry", "deako.local:23")
+    await after.async_load()
+    assert after.last_attempt_at is not None
+
+
+async def test_the_counts_beside_the_result_survive_a_reload(
+    hass, entry, hub, monkeypatch,
+):
+    monkeypatch.setattr(probe, "PASS_SETTLE_S", 2.2)
+    hub.devices[SWITCH].ack_delay = None
+    await set_up(hass, entry)
+    prober(hass).request_census()
+    await until(lambda: prober(hass).last_pass_at)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    result = hass.states.get("sensor.deako_hub_devices_not_answering_last_probe")
+    assert result.state == "0"
+    assert result.attributes["not_acknowledged"] == 1
 
 
 @pytest.mark.parametrize("suffix", ["+00:00", ""])
@@ -233,17 +266,23 @@ async def test_cancelling_setup_gives_the_hub_its_slot_back(hass, entry, hub):
     await until(lambda: hub.open_connections == 0)
 
 
-async def test_a_failed_unload_leaves_the_integration_running(hass, entry, hub):
+async def test_a_failed_unload_keeps_what_is_left_working(hass, entry, hub):
+    """Platforms unload separately, so one failing leaves the others gone."""
     await set_up(hass, entry)
+    unload = hass.config_entries.async_unload_platforms
+
+    async def all_but_lights(entry, platforms):
+        await unload(entry, [p for p in platforms if p != "light"])
+        return False
+
     with patch.object(
-        hass.config_entries, "async_unload_platforms", return_value=False,
+        hass.config_entries, "async_unload_platforms", side_effect=all_but_lights,
     ):
         assert not await hass.config_entries.async_unload(entry.entry_id)
 
     await call(hass, "light", "turn_on", "light.light_switch")
     await until(lambda: hub.sent_to(SWITCH) == [True])
-    assert prober(hass)._task is not None
-    await prober(hass).stop()
+    assert prober(hass)._task is None, "its off switch is no longer there"
     await hass.data[DOMAIN]["entry"].disconnect()
 
 
@@ -256,6 +295,20 @@ async def test_shutting_down_stops_a_pass_in_flight(hass, entry, hub, monkeypatc
     await hass.async_stop(force=True)
     assert task.done()
     assert len(hub.commands) == 1
+
+
+async def test_shutting_down_leaves_no_retry_behind(hass, entry, hub, monkeypatch):
+    monkeypatch.setattr(driver, "WITNESS_WINDOW_S", 0.1)
+    monkeypatch.setattr(driver, "RETRY_DELAY_S", 0.2)
+    hub.devices[DIMMER].event_delay = hub.devices[SWITCH].event_delay = None
+    await set_up(hass, entry)
+    client = hass.data[DOMAIN]["entry"]
+    await call(hass, "light", "turn_on", "light.light_switch")
+    await until(lambda: client.pending_retry)
+    await call(hass, "light", "turn_on", "light.light_dimmer")
+    await hass.async_stop(force=True)
+    await asyncio.sleep(0.5)  # past one pending retry, and one not yet due
+    assert len(hub.commands) == 2
 
 
 # -- lights ------------------------------------------------------------------

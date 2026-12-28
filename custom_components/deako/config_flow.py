@@ -112,7 +112,7 @@ def _validate(user_input: dict[str, Any]) -> tuple[str, int, dict[str, str]]:
     return host, port, errors
 
 
-def _normalize_host(host: str) -> str:
+def normalize_host(host: str) -> str:
     """Return the form two spellings of one host name have in common."""
     return host.lower().rstrip(".")
 
@@ -132,9 +132,9 @@ def _address_already_configured(
         # A version 1 entry that has not been migrated yet still keeps its
         # address in options.
         existing = {**dict(entry.data), **dict(entry.options)}
-        if _normalize_host(
+        if normalize_host(
             str(existing.get(CONF_IP_ADDRESS) or "")
-        ) != _normalize_host(host):
+        ) != normalize_host(host):
             continue
         if (existing.get(CONF_PORT) or DEFAULT_PORT) == port:
             return True

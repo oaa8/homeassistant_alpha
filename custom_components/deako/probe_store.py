@@ -18,6 +18,7 @@ from homeassistant.helpers import restore_state
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .config_flow import normalize_host
 from .const import DOMAIN
 
 STORAGE_VERSION = 1
@@ -42,7 +43,8 @@ class DeakoProbeStore:
         """Bind to one config entry, talking to one hub."""
         self._hass = hass
         self._entry_id = entry_id
-        self._address = address
+        host, _, port = address.rpartition(":")
+        self._address = f"{normalize_host(host)}:{port}"
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}.probe.{entry_id}",
         )

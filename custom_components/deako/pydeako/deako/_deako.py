@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -127,11 +127,12 @@ RETRY_DELAY_S = 30
 ACK_WINDOW_S = 2
 
 # DEVIATION (wayfinder #53): how long the reconnect refresh waits for the hub
-# to open a sweep before asking again, and how often it asks. Automatic probing
-# is held off until that refresh concludes, so a single lost reply would
-# otherwise switch the probe off for the life of the connection.
+# to open a sweep before asking again: quickly at first, then at a rate that
+# will not trouble a hub that is struggling. It never gives up while the
+# connection lasts, because automatic probing is held off until it succeeds.
 RESYNC_REPLY_TIMEOUT_S = 2
-RESYNC_ATTEMPTS = 3
+RESYNC_QUICK_ATTEMPTS = 3
+RESYNC_SLOW_INTERVAL_S = 60
 
 PROBE_ANSWERED = "answered"
 PROBE_NO_ANSWER = "no_answer"
@@ -159,15 +160,16 @@ class ProbeWrite:
 
         Every device is judged on its own WITNESS_WINDOW_S, wherever it sat in
         the pass. A command the hub never acknowledged says nothing about the
-        switch, so it is reported apart from one the switch did not answer.
+        switch, so it is reported apart from one the switch did not answer --
+        and first, because an EVENT heard meanwhile belongs to something else.
         """
+        if not self.acknowledged:
+            return PROBE_NOT_ACKNOWLEDGED
         if (
             self.witnessed_at is not None
             and self.witnessed_at - self.sent_at <= WITNESS_WINDOW_S
         ):
             return PROBE_ANSWERED
-        if not self.acknowledged:
-            return PROBE_NOT_ACKNOWLEDGED
         return PROBE_NO_ANSWER
 
 
@@ -180,8 +182,6 @@ class _WitnessWindow:
     dim: int | None
     is_retry: bool
     opened_at: float
-    # Commands this one replaced whose own EVENT may still be on its way.
-    superseded: list["_WitnessWindow"] = field(default_factory=list)
     task: asyncio.Task | None = None
 
     def matches(self, power: bool, dim: int | None) -> bool:
@@ -189,12 +189,6 @@ class _WitnessWindow:
         if self.power != power:
             return False
         return not power or None in (self.dim, dim) or self.dim == dim
-
-    def answered_by_older(self, power: bool, dim: int | None) -> bool:
-        """Report whether an EVENT belongs to a command this one replaced."""
-        return not self.matches(power, dim) and any(
-            older.matches(power, dim) for older in self.superseded
-        )
 
 
 
@@ -297,6 +291,11 @@ class Deako:
         self.command_lock = asyncio.Lock()
         self.queued_commands: Counter[str] = Counter()
         self.last_command: dict[str, float] = {}
+        # Commands whose own EVENT may still be on its way, oldest first. Kept
+        # apart from `pending_witness`, which only knows the newest: a window
+        # can close while an EVENT for something sent earlier is outstanding.
+        self.unanswered: dict[str, list[_WitnessWindow]] = {}
+        self.retries_allowed = True
         self.probe_writes: dict[str, ProbeWrite] = {}
         # DEVIATION (wayfinder #53): what is known on *this* connection. The
         # cache outlives a socket, so after a reconnect it holds pre-outage
@@ -987,19 +986,42 @@ class Deako:
         during the write found no window, and the one then opened could only
         ever expire as a miss.
         """
-        now = time.monotonic()
-        existing = self.close_witness(uuid)
+        self.close_witness(uuid)
         self.cancel_retry(uuid)
-        superseded = []
-        if existing is not None:
-            superseded = [
-                window for window in (*existing.superseded, existing)
-                if now - window.opened_at < WITNESS_WINDOW_S
-            ]
-            existing.superseded = []
-        self.pending_witness[uuid] = _WitnessWindow(
-            transaction_id, power, dim, is_retry, now, superseded,
+        window = _WitnessWindow(
+            transaction_id, power, dim, is_retry, time.monotonic(),
         )
+        self.pending_witness[uuid] = window
+        self.unanswered[uuid] = [*self.still_unanswered(uuid), window]
+
+    def still_unanswered(self, uuid: str) -> list[_WitnessWindow]:
+        """Return the commands to this device an EVENT could still be for."""
+        now = time.monotonic()
+        return [
+            window for window in self.unanswered.get(uuid, ())
+            if now - window.opened_at < WITNESS_WINDOW_S
+        ]
+
+    def settle_older_command(
+        self, uuid: str, power: bool, dim: int | None,
+    ) -> bool:
+        """Match an EVENT to a command, reporting whether it was an older one.
+
+        DEVIATION (wayfinder #53). The newest command gets first claim. Each
+        EVENT answers one command, so the rest stay outstanding.
+        """
+        newest = self.pending_witness.get(uuid)
+        unanswered = self.still_unanswered(uuid)
+        self.unanswered[uuid] = unanswered
+        if newest is not None and newest.matches(power, dim):
+            if newest in unanswered:
+                unanswered.remove(newest)
+            return False
+        for window in unanswered:
+            if window.matches(power, dim):
+                unanswered.remove(window)
+                return newest is not None
+        return False
 
     def arm_witness(self, uuid: str, transaction_id: str) -> None:
         """Start the clock on a command that has actually left (#53)."""
@@ -1062,6 +1084,8 @@ class Deako:
     ) -> None:
         """Re-ask, once, in RETRY_DELAY_S (DEVIATION, wayfinder #26)."""
         self.cancel_retry(uuid)
+        if not self.retries_allowed:
+            return
         self.pending_retry[uuid] = asyncio.create_task(
             self.retry_command(uuid, power, dim)
         )
@@ -1111,6 +1135,16 @@ class Deako:
         if pending is not None:
             pending.cancel()
 
+    def stop_retries(self) -> None:
+        """Send nothing more on our own account (DEVIATION, wayfinder #53).
+
+        For Home Assistant shutting down, where the connection stays up until
+        the process ends but a light must not move once nobody is watching.
+        """
+        self.retries_allowed = False
+        for uuid in list(self.pending_retry):
+            self.cancel_retry(uuid)
+
     def get_last_witness(self, uuid: str) -> float | None:
         """Return when the mesh last spoke for this device, or None.
 
@@ -1142,8 +1176,7 @@ class Deako:
         if probe is not None and probe.witnessed_at is None:
             probe.witnessed_at = now
 
-        window = self.pending_witness.get(uuid)
-        if window is None or not window.answered_by_older(power, dim):
+        if not self.settle_older_command(uuid, power, dim):
             self.close_witness(uuid)
             # The truth has arrived and update_state() is about to write it, so
             # there is no longer anything optimistic on display (wayfinder #39).
@@ -1171,6 +1204,7 @@ class Deako:
         """
         for uuid in list(self.pending_witness):
             self.close_witness(uuid)
+        self.unanswered = {}
         # Nothing is left to revert these, so they are given up now rather
         # than left showing a commanded value forever (wayfinder #39).
         for uuid in list(self.optimistic):
@@ -1221,7 +1255,9 @@ class Deako:
         sweep, because automatic probing waits for this one to conclude.
         """
         generation = self.connection_generation
-        for _attempt in range(RESYNC_ATTEMPTS):
+        attempt = 0
+        while True:
+            attempt += 1
             _LOGGER.info("Requesting device list to resync state after connect")
             self.sweep_opened.clear()
             if not await self.connection_manager.send_get_device_list():
@@ -1229,7 +1265,9 @@ class Deako:
                 return
             try:
                 await asyncio.wait_for(
-                    self.sweep_opened.wait(), RESYNC_REPLY_TIMEOUT_S,
+                    self.sweep_opened.wait(),
+                    RESYNC_REPLY_TIMEOUT_S if attempt < RESYNC_QUICK_ATTEMPTS
+                    else RESYNC_SLOW_INTERVAL_S,
                 )
                 return
             except asyncio.TimeoutError:
@@ -1238,12 +1276,22 @@ class Deako:
                     or generation != self.connection_generation
                 ):
                     return
-        _LOGGER.warning(
-            "The hub did not answer %i requests for its device list. State may "
-            "be out of date, and automatic probing is held off, until the next "
-            "reconnect",
-            RESYNC_ATTEMPTS,
-        )
+            if attempt == RESYNC_QUICK_ATTEMPTS:
+                _LOGGER.warning(
+                    "The hub is not answering requests for its device list. "
+                    "State may be out of date, and automatic probing is held "
+                    "off, until it does",
+                )
+
+    async def refresh_stale_devices(self) -> None:
+        """Ask again for devices that have not reported on this connection.
+
+        DEVIATION (wayfinder #53): a sweep can conclude short. Without this,
+        whatever it missed would go unprobed until the next reconnect.
+        """
+        if self.fresh_devices >= self.devices.keys():
+            return
+        await self.connection_manager.send_get_device_list()
 
     def get_devices(self) -> dict:
         """Get the devices that have been recorded."""
@@ -1359,16 +1407,22 @@ class Deako:
             )
         )
 
-    async def probe_device(self, uuid: str) -> ProbeWrite | None:
+    async def probe_device(
+        self, uuid: str, generation: int,
+    ) -> ProbeWrite | None:
         """Echo a device's reported state back at it, if that is safe now.
 
         DEVIATION (wayfinder #53). Returns None, having sent nothing, when the
         cached state is not known to be current: a command is still unsettled,
         or the device has not reported since this connection was made. Both are
         checked under the lock, and the state read there too, so nothing can
-        change between deciding and writing.
+        change between deciding and writing. `generation` is the connection the
+        pass began on, and is checked with them: waiting for the lock can
+        outlast it.
         """
         async with self.command_lock:
+            if generation != self.connection_generation:
+                raise DeviceCommandError("the connection to the hub changed")
             if (
                 uuid not in self.fresh_devices
                 or self.has_pending_command(uuid)

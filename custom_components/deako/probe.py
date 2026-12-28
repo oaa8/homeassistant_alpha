@@ -142,6 +142,7 @@ class DeakoProber:
         self._lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
         self._census_task: asyncio.Task | None = None
+        self._stopped = False
 
         # Governor state, on the monotonic clock: it is only ever read as a
         # difference, and must not move when the wall clock is corrected.
@@ -156,8 +157,8 @@ class DeakoProber:
         self._unwitnessed: int | None = None
         self._probed_at: dict[str, datetime] = {}
         self._probe_value: dict[str, tuple[bool, int | None]] = {}
-        self._not_acknowledged = 0
-        self._skipped = 0
+        self._not_acknowledged: int | None = None
+        self._skipped: int | None = None
         # What came of the last write to each device (wayfinder #45), or None
         # where the pass that made it was abandoned and nobody will ever know.
         self._probe_outcome: dict[str, str | None] = {}
@@ -199,6 +200,7 @@ class DeakoProber:
         """Begin governing. Nothing is sent until the first pass falls due."""
         if self._task is not None:
             return
+        self._stopped = False
         self._client.add_connection_listener(self._on_connection_change)
         self._client.add_sweep_listener(self._on_sweep)
         self._task = asyncio.create_task(self._governor())
@@ -211,8 +213,10 @@ class DeakoProber:
         left the building, and unloading the entry does not un-send them.
 
         Returns only once the tasks have ended, so nothing here can write to a
-        connection the caller is about to close.
+        connection the caller is about to close. That includes a census asked
+        for after this: its button outlives us by a moment while unloading.
         """
+        self._stopped = True
         self._client.remove_connection_listener(self._on_connection_change)
         self._client.remove_sweep_listener(self._on_sweep)
         tasks = [
@@ -264,12 +268,12 @@ class DeakoProber:
         return self._unwitnessed
 
     @property
-    def not_acknowledged(self) -> int:
+    def not_acknowledged(self) -> int | None:
         """How many of the last pass's commands the hub never took."""
         return self._not_acknowledged
 
     @property
-    def skipped(self) -> int:
+    def skipped(self) -> int | None:
         """How many devices the last pass never wrote to, being busy."""
         return self._skipped
 
@@ -328,6 +332,9 @@ class DeakoProber:
         a pass takes the better part of a minute, and a service call that
         blocks for that long looks like a hang.
         """
+        if self._stopped:
+            _LOGGER.warning("The probe has been stopped; not running a census")
+            return
         if self._census_task is not None and not self._census_task.done():
             _LOGGER.info("A census is already running; ignoring the request")
             return
@@ -474,6 +481,9 @@ class DeakoProber:
         lost. `writes` is filled in as it goes, so that an abandoned pass still
         knows what it sent.
         """
+        # Anything the last refresh missed gets another chance to report, and
+        # can still be written to when the pass comes back for it.
+        await self._client.refresh_stale_devices()
         waiting = list(self._client.get_devices())
         give_up_at: float | None = None
         while True:
@@ -482,7 +492,7 @@ class DeakoProber:
                 if self._connection_changed(generation):
                     return None
                 try:
-                    write = await self._client.probe_device(uuid)
+                    write = await self._client.probe_device(uuid, generation)
                 except DeviceCommandError as exc:
                     _LOGGER.warning("Could not probe %s: %s", uuid, exc.reason)
                     return None

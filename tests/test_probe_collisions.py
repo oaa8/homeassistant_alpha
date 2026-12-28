@@ -57,6 +57,7 @@ def short_delays(monkeypatch):
         (driver, "ACK_WINDOW_S", 0.15),
         (driver, "RETRY_DELAY_S", RETRY),
         (driver, "RESYNC_REPLY_TIMEOUT_S", 0.1),
+        (driver, "RESYNC_SLOW_INTERVAL_S", 0.2),
         (driver, "DEVICE_FOUND_WINDOW_S", 0.3),
         (driver, "DEVICE_LIST_POLLING_INTERVAL_S", 0.01),
         (driver, "DEVICE_FOUND_POLLING_INTERVAL_S", 0.01),
@@ -77,6 +78,9 @@ class House:
     def __init__(self, hub, client, prober, settings) -> None:
         self.hub, self.client = hub, client
         self.prober, self.settings = prober, settings
+
+    def probe(self, uuid: str):
+        return self.client.probe_device(uuid, self.client.connection_generation)
 
     async def census(self) -> None:
         self.prober.request_census()
@@ -190,7 +194,7 @@ async def test_a_probe_stands_down_for_a_command_already_being_written(
     gate, entered = hold_writes(house.client, monkeypatch)
     command = asyncio.create_task(house.client.control_device(A, True))
     await entered.wait()
-    echo = asyncio.create_task(house.client.probe_device(A))
+    echo = asyncio.create_task(house.probe(A))
     await asyncio.sleep(0.02)
     gate.set()
 
@@ -207,7 +211,7 @@ async def test_a_command_given_during_a_probe_write_goes_last_and_keeps_its_retr
     # The probe is answered, the command is lost, and its retry is answered.
     house = await make_house(FakeDevice(A, event_delays=[0.1, None, 0.02]))
     gate, entered = hold_writes(house.client, monkeypatch)
-    echo = asyncio.create_task(house.client.probe_device(A))
+    echo = asyncio.create_task(house.probe(A))
     await entered.wait()
     command = asyncio.create_task(house.client.control_device(A, True))
     await asyncio.sleep(0.02)
@@ -220,6 +224,45 @@ async def test_a_command_given_during_a_probe_write_goes_last_and_keeps_its_retr
     )
     await until(lambda: len(house.hub.commands) == 3)
     assert house.hub.sent_to(A) == [False, True, True]
+
+
+@pytest.mark.parametrize("probe_acknowledged", [True, False])
+async def test_a_probes_late_event_cannot_settle_a_later_command(
+    make_house, probe_acknowledged,
+):
+    """Even once the command between them has been confirmed, or none was open."""
+    house = await make_house(
+        FakeDevice(A, dim=30, event_delays=[0.25, 0.02, None],
+                   ack_delay=0 if probe_acknowledged else None),
+    )
+    await house.probe(A)
+    await until(lambda: len(house.hub.commands) == 1)
+    house.hub.devices[A].ack_delay = 0
+    if not probe_acknowledged:
+        await until(lambda: A not in house.client.pending_witness)
+    await house.client.control_device(A, True, 30)
+    await until(lambda: house.client.get_state(A)["power"])
+    await house.client.control_device(A, True, 80)
+
+    await until(lambda: not house.client.get_state(A)["power"])
+    assert A in house.client.pending_witness
+    await until(lambda: len(house.hub.commands) == 4)
+    assert house.hub.commands[-1] == (A, {"power": True, "dim": 80})
+
+
+async def test_a_probe_kept_waiting_does_not_write_to_the_next_connection(
+    make_house,
+):
+    house = await make_house(FakeDevice(A))
+    async with house.client.command_lock:
+        echo = asyncio.create_task(house.probe(A))
+        await asyncio.sleep(0.02)
+        house.hub.drop_connection()
+        await until(lambda: not house.client.is_connected())
+        await until(lambda: house.client.resynced)
+    with pytest.raises(driver.DeviceCommandError):
+        await echo
+    assert house.hub.commands == []
 
 
 async def test_a_retry_gives_way_to_a_newer_command_waiting_to_go_out(
@@ -368,15 +411,27 @@ async def test_a_partial_refresh_leaves_out_the_switch_that_did_not_report(
     assert house.prober.skipped == 1
 
 
-async def test_a_lost_device_list_request_does_not_stop_probing_for_good(make_house):
+async def test_lost_device_list_requests_do_not_stop_probing_for_good(make_house):
     house = await make_house(FakeDevice(A))
-    house.hub.ignore_list_requests = 1
+    house.hub.ignore_list_requests = 4  # more than are asked in quick succession
     house.hub.drop_connection()
     await until(lambda: not house.client.is_connected())
     house.prober.start()
 
     await until(lambda: house.hub.commands)
-    assert house.hub.list_requests == 3  # setup, the lost one, and the repeat
+    assert house.hub.list_requests == 6
+
+
+async def test_a_switch_the_refresh_missed_is_asked_about_again(make_house):
+    house = await make_house(FakeDevice(A))
+    house.hub.devices[A].list_gate = asyncio.Event()  # announced, never described
+    house.hub.drop_connection()
+    await until(lambda: not house.client.is_connected())
+    await until(lambda: house.client.resynced)
+    house.hub.devices[A].list_gate = None
+
+    await house.census()
+    assert house.hub.sent_to(A) == [False]
 
 
 async def test_a_sweep_cut_off_by_a_disconnect_does_not_count_as_a_refresh(
@@ -397,7 +452,10 @@ async def test_a_sweep_cut_off_by_a_disconnect_does_not_count_as_a_refresh(
 # -- verdicts ----------------------------------------------------------------
 
 
-async def test_each_kind_of_silence_is_reported_as_what_it_is(make_house):
+async def test_each_kind_of_silence_is_reported_as_what_it_is(
+    make_house, monkeypatch,
+):
+    # The first answers before its write returns, which must still count.
     house = await make_house(
         FakeDevice(A, event_delay=0),
         FakeDevice(B, event_delay=None),
@@ -405,7 +463,15 @@ async def test_each_kind_of_silence_is_reported_as_what_it_is(make_house):
         # Answers while the pass is still running, but outside its own window.
         FakeDevice("dddd", event_delay=WINDOW + 0.05),
     )
-    await house.census()
+    gate, entered = hold_writes(house.client, monkeypatch, before=False)
+    house.prober.request_census()
+    await entered.wait()
+    await until(lambda: house.client.get_last_witness(A))
+    gate.set()
+    # Something else reaching a switch says nothing about our own command.
+    await until(lambda: house.hub.sent_to("cccc"))
+    house.hub.press("cccc", True)
+    await house.prober._census_task
 
     outcome = house.prober.get_probe_outcome
     assert outcome(A) == "answered"
@@ -444,11 +510,11 @@ async def test_an_unexpected_error_does_not_end_probing(make_house, monkeypatch)
     house = await make_house(FakeDevice(A))
     real, calls = house.client.probe_device, []
 
-    async def fails_once(uuid: str):
-        calls.append(uuid)
+    async def fails_once(*args):
+        calls.append(args)
         if len(calls) == 1:
             raise RuntimeError("unexpected")
-        return await real(uuid)
+        return await real(*args)
 
     monkeypatch.setattr(house.client, "probe_device", fails_once)
     monkeypatch.setattr(probe, "PROBE_INTERVAL_S", 0.05)
@@ -485,8 +551,11 @@ async def test_the_hourly_budget_counts_from_the_remembered_attempt(
     settings = Settings(datetime.now(UTC) - age)
     house = await make_house(FakeDevice(A), settings=settings)
     house.prober.start()
-    await asyncio.sleep(0.15)
-    assert bool(house.hub.commands) is runs
+    if runs:
+        await until(lambda: house.hub.commands)
+    else:
+        await asyncio.sleep(0.15)
+        assert house.hub.commands == []
 
 
 async def test_stopping_waits_until_nothing_more_can_be_written(
@@ -499,5 +568,6 @@ async def test_stopping_waits_until_nothing_more_can_be_written(
     task = house.prober._task
     await house.prober.stop()
     assert task.done()
+    house.prober.request_census()  # its button can outlive the prober briefly
     await asyncio.sleep(0.1)
     assert len(house.hub.commands) == 1

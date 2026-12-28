@@ -102,7 +102,7 @@ async_migrate_entry = _INIT_NS["async_migrate_entry"]
 _FLOW_NS = _extract(
     INTEGRATION_CONFIG_FLOW,
     {"_LABEL", "_HOSTNAME", "validate_host", "validate_port",
-     "_normalize_host", "_address_already_configured"},
+     "normalize_host", "_address_already_configured"},
     {
         "ipaddress": ipaddress,
         "re": re,

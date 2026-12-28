@@ -66,12 +66,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await _async_release(hass, entry, connection)
         raise
 
+    async def stop_writing() -> None:
+        connection.stop_retries()
+        await prober.stop()
+
     prober.start()
-    # Home Assistant does not unload entries when it shuts down. Stopping here
-    # lets a pass in flight record that it was cut short.
+    # Home Assistant does not unload entries when it shuts down, and nothing
+    # may move a light once it has begun to. Stopping the probe also lets a
+    # pass in flight record that it was cut short.
     entry.async_on_unload(
         hass.async_add_shutdown_job(
-            HassJob(prober.stop, "stop the Deako reachability probe")
+            HassJob(stop_writing, "stop automatic writes to Deako switches")
         )
     )
     return True
@@ -135,8 +140,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await prober.stop()
 
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        # The entities are still there, so what they depend on stays too.
-        prober.start()
+        # Some entities may still be there, so the connection they depend on
+        # stays. The probe does not: its off switch may be among those gone.
+        _LOGGER.warning(
+            "Not everything could be unloaded. Lights that remain still work, "
+            "but the reachability probe is stopped until Home Assistant "
+            "restarts"
+        )
         return False
 
     await _async_release(hass, entry, connection)

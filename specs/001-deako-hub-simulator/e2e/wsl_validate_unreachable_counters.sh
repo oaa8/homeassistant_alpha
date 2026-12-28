@@ -106,9 +106,6 @@ PASS_BUDGET_S=40
 # The mark's whole arc off one census: write, miss at 5s, retry at 35s, second
 # miss at 40s.
 MARK_ARC_S=70
-# Long enough to cover a witness window and a retry, which is how long it would
-# take the measurement to re-mark a switch if it were feeding the detector.
-NO_REMARK_WATCH_S=45
 
 PASSED=0
 FAILED=0

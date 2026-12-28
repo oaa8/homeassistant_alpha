@@ -890,8 +890,14 @@ class DeakoProbeUnwitnessed(DeakoProbePassSensor):
         return self.restored_count()
 
     @property
-    def extra_state_attributes(self) -> dict[str, int]:
+    def extra_state_attributes(self) -> dict[str, int | None]:
         """Account for the devices that are in neither count."""
+        if self.prober.unwitnessed is None:
+            restored = self._restored_attributes
+            return {
+                "not_acknowledged": restored.get("not_acknowledged"),
+                "skipped": restored.get("skipped"),
+            }
         return {
             "not_acknowledged": self.prober.not_acknowledged,
             "skipped": self.prober.skipped,
